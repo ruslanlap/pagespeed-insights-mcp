@@ -227,6 +227,34 @@ describe("v2.4+ upgrades: zero-config, multimodal visuals, CrUX history, superse
     expect(cruxErr.content[0].text).toContain("GOOGLE_API_KEY is required");
   });
 
+  it("adds an actionable enable hint to a real CrUX 403", async () => {
+    vi.stubEnv("GOOGLE_API_KEY", "k1");
+    await connectMcp();
+    const googleBody = JSON.stringify({
+      error: {
+        code: 403,
+        message: "Permission denied on the service.",
+        status: "PERMISSION_DENIED",
+        details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "ACCESS_DENIED", domain: "googleapis.com" }],
+      },
+    });
+    nock("https://chromeuxreport.googleapis.com")
+      .post("/v1/records:queryRecord")
+      .query(true)
+      .reply(403, googleBody, { "content-type": "application/json" });
+
+    const res = (await client.callTool({
+      name: "pagespeed_get_field_data",
+      arguments: { url: "https://example.com", scope: "origin" },
+    })) as any;
+
+    expect(res.isError).toBe(true);
+    const text = res.content[0].text as string;
+    expect(text).toContain("Permission denied on the service.");
+    expect(text).toContain("enable the Chrome UX Report API");
+    expect(text).toContain("https://console.cloud.google.com/apis/library/chromeuxreport.googleapis.com");
+  });
+
   it("reuses multi-category analyze cache in subsequent diagnose calls (superset cache hit)", async () => {
     vi.stubEnv("GOOGLE_API_KEY", "k1");
     await connectMcp();

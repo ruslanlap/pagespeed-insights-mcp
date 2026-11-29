@@ -418,6 +418,10 @@ export class PageSpeedClient {
             if (!response.ok) {
               const errorText = await response.text();
               const error = new Error(`CrUX API error: ${response.status} ${response.statusText} - ${errorText}`);
+              // 403 from CrUX is almost always the API not being enabled on the key's project.
+              if (response.status === 403) {
+                error.message += " Hint: enable the Chrome UX Report API on the key's project (https://console.cloud.google.com/apis/library/chromeuxreport.googleapis.com) and check the key's API restrictions.";
+              }
               if (response.status >= 400 && response.status < 500) error.name = "ClientError";
               throw error;
             }
