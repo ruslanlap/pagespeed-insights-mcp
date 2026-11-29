@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import nock from "nock";
+import sharp from "sharp";
 import { resetEnvCache } from "../env.js";
 import { cache } from "../cache.js";
 import { PageSpeedInsightsServer } from "../index.js";
@@ -325,6 +326,60 @@ describe("v2.4+ upgrades: zero-config, multimodal visuals, CrUX history, superse
     expect(parsed.result.finalScreenshot).toEqual({ width: 360, height: 640 });
     expect(parsed).toEqual(res.structuredContent);
     expect(JSON.stringify(res)).not.toContain("base64");
+  });
+
+  it.each(["mapped", "unmapped", "incompatible", "corrupt"])("only draws raster overlays on the matching full-page frame (%s)", async (mode) => {
+    await connectMcp();
+    const background = { r: 255, g: 255, b: 255 };
+    const final = await sharp({ create: { width: 40, height: 30, channels: 3, background } }).png().toBuffer();
+    const full = await sharp({ create: { width: 80, height: 120, channels: 3, background } }).webp({ lossless: true }).toBuffer();
+    const response = makeRichPsiResponse();
+    const audits = response.lighthouseResult.audits;
+    audits["final-screenshot"].details = { data: `data:image/png;base64,${final.toString("base64")}`, width: 40, height: 30 };
+    audits["lcp-discovery-insight"].details.items[0].node = {
+      ...audits["lcp-discovery-insight"].details.items[0].node,
+      ...{ lhId: "hero", boundingRect: { left: 1, top: 1, width: 10, height: 8 } },
+    };
+    Object.assign(audits, {
+      "layout-shift-elements": { details: { items: [
+        { score: 0.1, node: { lhId: "shift", selector: "#shift" } },
+        { score: 0.1, node: { lhId: "absent", boundingRect: { left: 30, top: 12, width: 6, height: 6 } } },
+      ] } },
+    });
+    Object.assign(response.lighthouseResult, {
+      fullPageScreenshot: {
+        screenshot: {
+          data: `data:image/webp;base64,${mode === "corrupt" ? "AAAA" : full.toString("base64")}`,
+          width: mode === "incompatible" ? 80 : 40,
+          height: 60,
+        },
+        nodes: mode === "unmapped" ? {} : {
+          hero: { left: 4, top: 32, width: 14, height: 12 },
+          shift: { left: 21, top: 42, width: 13, height: 12 },
+        },
+      },
+    });
+    nock("https://www.googleapis.com").get("/pagespeedonline/v5/runPagespeed").query(true).reply(200, response);
+    const args = { url: "https://example.com", focus: "visual" };
+    const result = (await client.callTool({ name: "pagespeed_diagnose_page", arguments: args })) as any;
+    expect(result.isError).toBeFalsy();
+    const images = result.content.filter((block: any) => block.type === "image");
+    expect(images[0].data).toBe(final.toString("base64"));
+    expect(images).toHaveLength(mode === "mapped" ? 4 : 3);
+    if (mode === "mapped") {
+      expect(images[1].mimeType).toBe("image/png");
+      const { data, info } = await sharp(Buffer.from(images[1].data, "base64")).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      expect(info).toMatchObject({ width: 80, height: 120, channels: 3 });
+      const pixel = (x: number, y: number) => [...data.subarray((y * info.width + x) * 3, (y * info.width + x) * 3 + 3)];
+      expect(pixel(8, 70)).toEqual([0, 255, 0]);
+      expect(pixel(42, 90)).toEqual([255, 0, 0]);
+      expect(pixel(2, 4)).toEqual([255, 255, 255]); // audit rect belongs to a different frame
+      expect(pixel(60, 28)).toEqual([255, 255, 255]); // no full-page mapping
+      expect(pixel(18, 73)).toEqual([255, 255, 255]); // inside the outline, untouched
+      const json = (await client.callTool({ name: "pagespeed_diagnose_page", arguments: { ...args, responseFormat: "json" } })) as any;
+      expect(json.content).toHaveLength(1);
+      expect(JSON.stringify(json)).not.toContain("base64");
+    }
   });
 
   it("bounds the JSON text for tool argument errors too", async () => {

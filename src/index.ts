@@ -66,6 +66,7 @@ import {
   parseDataUriImage,
   formatCruxHistogram,
 } from "./formatters.js";
+import { annotateFullPageScreenshot } from "./visual-overlay.js";
 
 const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
 const CHARACTER_LIMIT = 25_000;
@@ -1516,10 +1517,17 @@ export class PageSpeedInsightsServer {
       }
 
       const { finalScreenshot, filmstrip, fullPageScreenshot } = visualData;
+      const overlay = await annotateFullPageScreenshot(
+        fullPageScreenshot,
+        elementData.lcpElement,
+        elementData.clsElements.map(({ node }) => node)
+      );
       const region = (node: typeof elementData.lcpElement) => node && ({
         selector: node.selector,
         boundingRect: node.boundingRect,
       });
+      // Overlay follows the original final screenshot; it never replaces it.
+      if (overlay) imageBlocks.splice(Math.min(1, imageBlocks.length), 0, overlay);
       return {
         structuredData: {
           finalScreenshot: finalScreenshot && { width: finalScreenshot.width, height: finalScreenshot.height },
