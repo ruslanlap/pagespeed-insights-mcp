@@ -16,8 +16,8 @@ if [ -z "${GITHUB_TOKEN:-}" ]; then
   exit 1
 fi
 
-if [ -z "${NPM_TOKEN:-}" ]; then
-  echo "❌ NPM_TOKEN is not set."
+if [ -z "${NPM_TOKEN:-}" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+  echo "❌ Public npm publishing requires GitHub OIDC or NPM_TOKEN."
   exit 1
 fi
 
