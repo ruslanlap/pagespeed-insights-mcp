@@ -99,7 +99,7 @@ print_info "Claude Desktop config path: $CONFIG_PATH"
 # stdin is the downloaded script, so use an existing GOOGLE_API_KEY environment
 # variable and avoid blocking or exiting on EOF.
 echo
-print_info "To use this MCP server, you need a Google API key for PageSpeed Insights."
+print_info "A Google API key is optional for startup and recommended for PSI quotas. CrUX requires a key."
 echo "Get one at: https://console.cloud.google.com/"
 echo
 API_KEY="${GOOGLE_API_KEY:-}"
@@ -108,24 +108,16 @@ if [ -n "$API_KEY" ]; then
 elif [ -t 0 ]; then
     read -r -p "Enter your Google API key (or press Enter to configure later): " API_KEY
 else
-    print_warning "No GOOGLE_API_KEY environment variable found; configure it later in your MCP client."
+    print_info "No GOOGLE_API_KEY set; generating a configuration without a key."
 fi
 
 # Create configuration snippet
-CONFIG_SNIPPET=$(cat <<EOF
-{
-  "mcpServers": {
-    "pagespeed-insights": {
-      "command": "node",
-      "args": ["$MCP_PATH"],
-      "env": {
-        "GOOGLE_API_KEY": "${API_KEY:-YOUR_API_KEY_HERE}"
-      }
-    }
-  }
-}
-EOF
-)
+CONFIG_SNIPPET=$(MCP_PATH="$MCP_PATH" GOOGLE_API_KEY="$API_KEY" node -e '
+    const { MCP_PATH, GOOGLE_API_KEY } = process.env;
+    const server = { command: "node", args: [MCP_PATH] };
+    if (GOOGLE_API_KEY) server.env = { GOOGLE_API_KEY };
+    console.log(JSON.stringify({ mcpServers: { "pagespeed-insights": server } }, null, 2));
+')
 
 echo
 print_status "Installation completed!"
@@ -143,7 +135,7 @@ echo
 if [ -n "$API_KEY" ]; then
     print_status "Your API key has been included in the configuration above."
 else
-    print_warning "Remember to replace 'YOUR_API_KEY_HERE' with your actual Google API key."
+    print_info "You can add GOOGLE_API_KEY to the MCP client config later for CrUX."
 fi
 
 echo

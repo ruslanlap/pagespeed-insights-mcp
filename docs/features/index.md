@@ -6,7 +6,7 @@ The PageSpeed Insights MCP server provides six workflow-oriented tools designed 
 
 Run comprehensive Lighthouse audits across configurable categories and device strategies:
 
-*   **Multi-Category Audits**: Audit Performance, Accessibility, Best Practices, SEO, and PWA scores.
+*   **Multi-Category Audits**: Audit Performance, Accessibility, Best Practices, and SEO scores.
 *   **Core Web Vitals**: In-depth lab metrics including LCP (Largest Contentful Paint), CLS (Cumulative Layout Shift), and INP (Interaction to Next Paint) / TBT (Total Blocking Time).
 *   **Multi-Run Stability**: Execute 1 to 5 runs to calculate the median run and spread, reducing lab variability.
 *   **Tailored Report Types**:

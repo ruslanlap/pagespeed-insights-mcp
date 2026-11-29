@@ -266,8 +266,8 @@ describe("ResponseParser — diagnostic contracts", () => {
     expect(ResponseParser.extractImageOptimizationData(data)).toEqual({ responsiveImages: [], offscreenImages: [], unoptimizedImages: [], modernFormats: [] });
     expect(ResponseParser.extractRenderBlockingData(data)).toEqual({ resources: [], totalWastedMs: 0, criticalChains: null });
     expect(ResponseParser.extractThirdPartyData(data)).toEqual({ summary: [], totalBlockingTime: 0, totalTransferSize: 0, facades: [] });
-    expect(ResponseParser.extractOtherCategories(data)).toEqual(Object.fromEntries(['accessibility', 'seo', 'bestPractices', 'pwa'].map(key => [key, { score: null, keyAudits: [] }])));
-    expect(ResponseParser.extractDetailedMetrics(data)).toEqual({ firstContentfulPaint: undefined, largestContentfulPaint: undefined, cumulativeLayoutShift: undefined, totalBlockingTime: undefined, maxPotentialFID: undefined, speedIndex: undefined, timeToInteractive: undefined });
+    expect(ResponseParser.extractOtherCategories(data)).toEqual(Object.fromEntries(['accessibility', 'seo', 'bestPractices'].map(key => [key, { score: null, keyAudits: [] }])));
+    expect(ResponseParser.extractDetailedMetrics(data)).toEqual({ firstContentfulPaint: undefined, largestContentfulPaint: undefined, cumulativeLayoutShift: undefined, totalBlockingTime: undefined, speedIndex: undefined, timeToInteractive: undefined });
   });
 
   it("preserves legacy screenshots and filmstrip timing, with documented defaults", () => {
@@ -366,7 +366,7 @@ describe("ResponseParser — diagnostic contracts", () => {
   it("falls back to individual audit values without converting milliseconds or CLS", () => {
     const ids = ['first-contentful-paint', 'largest-contentful-paint', 'cumulative-layout-shift', 'total-blocking-time', 'max-potential-fid', 'speed-index', 'interactive'];
     const values = [1800, 4000, 0.25, 600, 300, 5800, 7000];
-    expect(ResponseParser.extractDetailedMetrics(auditResponse(Object.fromEntries(ids.map((id, i) => [id, { numericValue: values[i] }]))))).toEqual({ firstContentfulPaint: 1800, largestContentfulPaint: 4000, cumulativeLayoutShift: 0.25, totalBlockingTime: 600, maxPotentialFID: 300, speedIndex: 5800, timeToInteractive: 7000 });
+    expect(ResponseParser.extractDetailedMetrics(auditResponse(Object.fromEntries(ids.map((id, i) => [id, { numericValue: values[i] }]))))).toEqual({ firstContentfulPaint: 1800, largestContentfulPaint: 4000, cumulativeLayoutShift: 0.25, totalBlockingTime: 600, speedIndex: 5800, timeToInteractive: 7000 });
   });
 
   it("keeps lab metric units intact and falls back from null aggregate values", () => {
@@ -374,7 +374,7 @@ describe("ResponseParser — diagnostic contracts", () => {
       metrics: { details: { items: [{ firstContentfulPaint: null, largestContentfulPaint: 2500, cumulativeLayoutShift: 0.1, totalBlockingTime: 200, maxPotentialFID: 100, speedIndex: 3400, interactive: 5000 }] } },
       'first-contentful-paint': { numericValue: 1800 },
     });
-    expect(ResponseParser.extractDetailedMetrics(response)).toEqual({ firstContentfulPaint: 1800, largestContentfulPaint: 2500, cumulativeLayoutShift: 0.1, totalBlockingTime: 200, maxPotentialFID: 100, speedIndex: 3400, timeToInteractive: 5000 });
+    expect(ResponseParser.extractDetailedMetrics(response)).toEqual({ firstContentfulPaint: 1800, largestContentfulPaint: 2500, cumulativeLayoutShift: 0.1, totalBlockingTime: 200, speedIndex: 3400, timeToInteractive: 5000 });
   });
 });
 
@@ -386,7 +386,7 @@ describe("ResponseParser — numeric fidelity", () => {
     }
     expect(ResponseParser.extractOtherCategories(response)).toEqual({
       accessibility: { score: 0, keyAudits: [] }, seo: { score: 0, keyAudits: [] },
-      bestPractices: { score: 0, keyAudits: [] }, pwa: { score: 0, keyAudits: [] },
+      bestPractices: { score: 0, keyAudits: [] },
     });
   });
 
@@ -398,7 +398,7 @@ describe("ResponseParser — numeric fidelity", () => {
     response.lighthouseResult!.audits.metrics = { details: { items: [Object.fromEntries(keys.map(key => [key, 0]))] } } as any;
     expect(ResponseParser.extractDetailedMetrics(response)).toEqual({
       firstContentfulPaint: 0, largestContentfulPaint: 0, cumulativeLayoutShift: 0,
-      totalBlockingTime: 0, maxPotentialFID: 0, speedIndex: 0, timeToInteractive: 0,
+      totalBlockingTime: 0, speedIndex: 0, timeToInteractive: 0,
     });
   });
 });
