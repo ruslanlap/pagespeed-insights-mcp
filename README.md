@@ -115,7 +115,16 @@ npx pagespeed-insights-mcp check https://example.com --strategy mobile --min-sco
 
 # Or load thresholds from .pagespeed.json (supports route overrides) and output JSON
 npx pagespeed-insights-mcp check https://example.com --budget .pagespeed.json --json
+
+# Per-type transfer budgets (Lighthouse resource-summary; 0 is a real limit, an unmeasured run fails the check)
+npx pagespeed-insights-mcp check https://example.com --max-js-bytes 150000 --max-image-bytes 400000
 ```
+
+`.pagespeed.json` is discovered from the nearest project root (`.git` or `.pagespeed.json`) at or above the
+working directory, so `check` and the MCP server pick up the same `strategy`, `budget` and route `budgets` from
+any checkout subdirectory. Precedence: per-call/flag values > route budget (exact URL, else pathname) > `budget`.
+The MCP `pagespeed_analyze_page` and `pagespeed_compare_pages` tools apply the same defaults; `compare` resolves
+each URL's route budget independently.
 
 <details>
 <summary><strong>Example <code>.pagespeed.json</code></strong></summary>
@@ -127,16 +136,34 @@ npx pagespeed-insights-mcp check https://example.com --budget .pagespeed.json --
     "performanceScore": 85,
     "lcp": 2500,
     "cls": 0.1,
-    "tbt": 200
+    "tbt": 200,
+    "jsBytes": 150000,
+    "imageBytes": 400000
   },
   "budgets": {
     "/checkout": {
       "performanceScore": 92,
-      "lcp": 2000
+      "lcp": 2000,
+      "jsBytes": 100000
     }
-  }
+  },
+  "baselinesDir": ".pagespeed"
 }
 ```
+
+Budget keys: `performanceScore` (≥), `lcp`/`tbt`/`fcp`/`si`/`ttfb` (ms, ≤), `cls` (≤), `totalByteWeight` (bytes, ≤),
+`jsBytes` and `imageBytes` (transfer bytes from Lighthouse `resource-summary`, ≤). A budget whose measurement is
+missing from the result fails rather than passing silently.
+
+### Baseline storage (`.pagespeed/baselines.json`)
+
+Baseline files are shared by the CLI and MCP server. The directory is chosen in this order (first match wins):
+
+1. `PAGESPEED_BASELINES_DIR` environment variable.
+2. `baselinesDir` in the project's `.pagespeed.json` (relative paths resolve against that file).
+3. `<project root>/.pagespeed/` — created on first write, so it does not need to pre-exist. The project root is the
+   nearest ancestor with `.git` or `.pagespeed.json`, so baselines land in the checkout, not in the subdirectory.
+4. `~/.pagespeed-mcp/` when there is no project — a personal global store is never mixed with a project's.
 
 </details>
 
@@ -162,7 +189,7 @@ MCP_AUTH_TOKEN=your-secret npx pagespeed-insights-mcp --http --port 3000 --host 
 | `LOG_LEVEL` | `info` | `trace \| debug \| info \| warn \| error \| fatal` (JSON to `stderr`). |
 | `LOG_PRETTY` | `false` | Set `true` for colorized `pino-pretty` logs during local dev. |
 | `MCP_AUTH_TOKEN` | *(optional)* | Bearer token required on `/mcp` in `--http` mode. |
-| `PAGESPEED_BASELINES_DIR` | `~/.pagespeed-mcp` | Override baseline storage dir (auto-detects `.pagespeed/` in project root). |
+| `PAGESPEED_BASELINES_DIR` | *(optional)* | Override baseline storage dir. Without it: `.pagespeed/baselinesDir`, else `<project root>/.pagespeed/`, else `~/.pagespeed-mcp`. |
 | `CHROME_PATH` | *(auto)* | Chrome/Chromium binary path for local Lighthouse (`localhost`). |
 
 ---

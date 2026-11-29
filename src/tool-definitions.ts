@@ -29,10 +29,12 @@ const budget = {
     fcp: { type: "number", minimum: 0, description: "Maximum FCP in milliseconds." },
     si: { type: "number", minimum: 0, description: "Maximum Speed Index in milliseconds." },
     ttfb: { type: "number", minimum: 0, description: "Maximum server TTFB in milliseconds." },
-    totalByteWeight: { type: "number", minimum: 0, description: "Maximum page transfer weight in bytes." },
+    totalByteWeight: { type: "number", minimum: 0, description: "Maximum page transfer weight in bytes (Lighthouse total-byte-weight)." },
+    jsBytes: { type: "integer", minimum: 0, description: "Maximum JavaScript transfer bytes (Lighthouse resource-summary script row). Unmeasured runs fail the check." },
+    imageBytes: { type: "integer", minimum: 0, description: "Maximum image transfer bytes (Lighthouse resource-summary image row). Unmeasured runs fail the check." },
   },
   additionalProperties: false,
-  description: "Optional performance budget thresholds to validate against the measured result.",
+  description: "Optional performance budget thresholds to validate against the measured result. Per-call values override the project's .pagespeed.json route budget and defaults.",
 };
 const workspaceDir = {
   type: "string",

@@ -74,6 +74,10 @@ export interface PerformanceBudget {
   si?: number;
   ttfb?: number;
   totalByteWeight?: number;
+  /** Max JS transfer bytes (Lighthouse `resource-summary`, `script` row). */
+  jsBytes?: number;
+  /** Max image transfer bytes (Lighthouse `resource-summary`, `image` row). */
+  imageBytes?: number;
 }
 
 export interface ComparisonResult {

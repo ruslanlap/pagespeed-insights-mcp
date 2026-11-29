@@ -49,6 +49,9 @@ import {
   PerformanceBudgetSchema,
   evaluateBudget,
   formatBudgetReport,
+  loadProjectConfig,
+  resolveBudget,
+  type ProjectConfig,
 } from "./budgets.js";
 import { z } from "zod";
 import { V2_TOOLS } from "./tool-definitions.js";
@@ -237,6 +240,11 @@ export class PageSpeedInsightsServer {
   private async dispatchTool(name: string, args: unknown): Promise<any> {
     const raw = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
     const { responseFormat = "markdown", ...inputArgs } = raw;
+    // Same project defaults as the CLI: `.pagespeed.json` strategy unless the caller set one.
+    if (name === "pagespeed_analyze_page" || name === "pagespeed_compare_pages") {
+      const project = loadProjectConfig();
+      if (project?.strategy && inputArgs.strategy === undefined) inputArgs.strategy = project.strategy;
+    }
     let result: any;
 
     switch (name) {
@@ -429,13 +437,13 @@ export class PageSpeedInsightsServer {
     return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
   }
 
-  private async handleAnalyzePageSpeed(args: any) {
+  private async handleAnalyzePageSpeed(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
 
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url, strategy: input.strategy }, "Starting PageSpeed analysis");
 
       const result = await this.client.analyzePageSpeed(input, correlationId);
@@ -469,13 +477,13 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handlePerformanceSummary(args: any) {
+  private async handlePerformanceSummary(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "performance-summary");
 
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url }, "Getting performance summary");
 
       const category = [...new Set(["performance", ...input.category])] as AnalyzePageSpeedInput["category"];
@@ -635,7 +643,7 @@ export class PageSpeedInsightsServer {
     return map;
   }
 
-  private async handleCompareBaseline(args: any) {
+  private async handleCompareBaseline(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "compare-baseline");
 
@@ -702,8 +710,9 @@ export class PageSpeedInsightsServer {
         text += `\n> Savings and ranges do not add up; use the order, not the sum. Quote guaranteed, not median.\n`;
       }
 
-      if (input.budget) {
-        text += `\n${formatBudgetReport(evaluateBudget(result, input.budget))}\n`;
+      const budget = resolveBudget(project, input.url, input.budget);
+      if (budget) {
+        text += `\n${formatBudgetReport(evaluateBudget(result, budget))}\n`;
       }
 
       logger.info({ url: input.url }, "compare_baseline done");
@@ -979,7 +988,7 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handleComparePages(args: any) {
+  private async handleComparePages(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "compare-pages");
 
@@ -1022,10 +1031,12 @@ export class PageSpeedInsightsServer {
       const comparison: Record<string, unknown> = {
         ...this.createComparison(resultA, resultB, input),
       };
-      if (input.budget) {
+      const budgetA = resolveBudget(project, input.urlA, input.budget);
+      const budgetB = resolveBudget(project, input.urlB, input.budget);
+      if (budgetA || budgetB) {
         comparison.budgetEvaluation = {
-          urlA: evaluateBudget(resultA, input.budget),
-          urlB: evaluateBudget(resultB, input.budget),
+          urlA: budgetA ? evaluateBudget(resultA, budgetA) : null,
+          urlB: budgetB ? evaluateBudget(resultB, budgetB) : null,
         };
       }
 
@@ -1173,14 +1184,14 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handleGetRecommendations(args: any) {
+  private async handleGetRecommendations(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-recommendations");
 
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
       const workspaceDir = typeof args?.workspaceDir === "string" ? args.workspaceDir : undefined;
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url, strategy: input.strategy }, "Generating performance recommendations");
 
       const result = await this.client.analyzePageSpeed(input, correlationId);
@@ -2010,7 +2021,7 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handleGetFullAudit(args: any) {
+  private async handleGetFullAudit(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-full-audit");
 
@@ -2019,7 +2030,7 @@ export class PageSpeedInsightsServer {
         ...args,
         category: args.categories || args.category || ["performance", "accessibility", "best-practices", "seo"],
       });
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url, strategy: input.strategy }, "Getting full audit");
 
       const result = await this.client.analyzePageSpeed(

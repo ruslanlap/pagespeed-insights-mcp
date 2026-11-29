@@ -1,7 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { median } from "./multirun.js";
 import { z } from "zod";
 import type { PageSpeedInsightsResponse, PerformanceBudget } from "./types.js";
+
+const byteBudget = z.number().finite().int().min(0);
 
 export const PerformanceBudgetSchema = z
   .object({
@@ -13,6 +16,10 @@ export const PerformanceBudgetSchema = z
     si: z.number().finite().min(0).optional(),
     ttfb: z.number().finite().min(0).optional(),
     totalByteWeight: z.number().finite().min(0).optional(),
+    /** Max JavaScript transfer bytes (Lighthouse `resource-summary` `script` row). */
+    jsBytes: byteBudget.optional(),
+    /** Max image transfer bytes (Lighthouse `resource-summary` `image` row). */
+    imageBytes: byteBudget.optional(),
   })
   .strict();
 
@@ -43,15 +50,29 @@ export interface BudgetEvaluationResult {
   violations: BudgetCheck[];
 }
 
+/**
+ * Nearest project root (directory holding `.git` or `.pagespeed.json`) at or
+ * above `start`, so `check` and MCP behave the same from checkout subdirectories.
+ * Falls back to `start`, preserving cwd behavior for legacy `.pagespeed/`-only setups.
+ */
+export function findProjectDir(start: string = process.cwd()): string {
+  let dir = resolve(start);
+  for (;;) {
+    if (existsSync(join(dir, ".git")) || existsSync(join(dir, ".pagespeed.json"))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return resolve(start);
+    dir = parent;
+  }
+}
+
 export function loadProjectConfig(
   cwd: string = process.cwd(),
   explicitPath?: string
 ): ProjectConfig | null {
+  const projectDir = findProjectDir(cwd);
   const targetPath = explicitPath
-    ? isAbsolute(explicitPath)
-      ? explicitPath
-      : join(cwd, explicitPath)
-    : join(cwd, ".pagespeed.json");
+    ? resolve(cwd, explicitPath)
+    : join(projectDir, ".pagespeed.json");
 
   if (!existsSync(targetPath)) {
     if (explicitPath) {
@@ -79,28 +100,33 @@ export function loadProjectConfig(
   return parsed.data;
 }
 
+/** Route budget only: exact URL match, else its pathname. No project defaults merged in. */
+function routeBudget(
+  config: ProjectConfig | null,
+  targetUrl?: string
+): PerformanceBudget | undefined {
+  if (config?.budgets && targetUrl) {
+    if (config.budgets[targetUrl]) {
+      return config.budgets[targetUrl];
+    }
+    try {
+      return config.budgets[new URL(targetUrl).pathname];
+    } catch {
+      return undefined; // Not a parseable URL; exact lookup already ran
+    }
+  }
+  return undefined;
+}
+
+/** Project defaults < route budget < explicit per-call overrides. */
 export function resolveBudget(
   config: ProjectConfig | null,
   targetUrl?: string,
   overrides?: PerformanceBudget
 ): PerformanceBudget | undefined {
-  let matchedRouteBudget: PerformanceBudget | undefined;
-  if (config?.budgets && targetUrl) {
-    if (config.budgets[targetUrl]) {
-      matchedRouteBudget = config.budgets[targetUrl];
-    } else {
-      try {
-        const parsed = new URL(targetUrl);
-        matchedRouteBudget = config.budgets[parsed.pathname];
-      } catch {
-        // Ignore unparseable URL; exact lookup already ran
-      }
-    }
-  }
-
   const merged: PerformanceBudget = {
     ...(config?.budget ?? {}),
-    ...(matchedRouteBudget ?? {}),
+    ...(routeBudget(config, targetUrl) ?? {}),
     ...(overrides ?? {}),
   };
 
@@ -111,6 +137,7 @@ interface BudgetRule {
   key: keyof PerformanceBudget;
   label: string;
   auditId?: string;
+  resourceType?: string;
   comparator: ">=" | "<=";
   unit: string;
 }
@@ -124,7 +151,28 @@ const BUDGET_RULES: BudgetRule[] = [
   { key: "si", label: "Speed Index", auditId: "speed-index", comparator: "<=", unit: "ms" },
   { key: "ttfb", label: "TTFB", auditId: "server-response-time", comparator: "<=", unit: "ms" },
   { key: "totalByteWeight", label: "Total Byte Weight", auditId: "total-byte-weight", comparator: "<=", unit: "bytes" },
+  { key: "jsBytes", label: "JavaScript Transfer", resourceType: "script", comparator: "<=", unit: "bytes" },
+  { key: "imageBytes", label: "Image Transfer", resourceType: "image", comparator: "<=", unit: "bytes" },
 ];
+
+/** `resource-summary` has no numericValue, so multirun spreads do not cover it. */
+function resourceTransferSizes(
+  data: PageSpeedInsightsResponse,
+  resourceType: string
+): (number | null)[] {
+  const runs: PageSpeedInsightsResponse[] = (data as any).multirun?.runs?.length
+    ? (data as any).multirun.runs
+    : [data];
+  return runs.map((run) => {
+    const items = run.lighthouseResult?.audits?.["resource-summary"]?.details?.items;
+    const row = Array.isArray(items)
+      ? items.find((item) => item?.resourceType === resourceType)
+      : undefined;
+    return typeof row?.transferSize === "number" && Number.isFinite(row.transferSize)
+      ? row.transferSize
+      : null;
+  });
+}
 
 function extractMetricActual(
   data: PageSpeedInsightsResponse,
@@ -146,6 +194,12 @@ function extractMetricActual(
     return typeof rawScore === "number" && Number.isFinite(rawScore)
       ? Math.round(rawScore * 100)
       : null;
+  }
+
+  if (rule.resourceType) {
+    const sizes = resourceTransferSizes(data, rule.resourceType);
+    // Fail closed: one run without the measurement makes the budget unverifiable.
+    return sizes.some((size) => size === null) ? null : median(sizes as number[]);
   }
 
   if (!rule.auditId) return null;
