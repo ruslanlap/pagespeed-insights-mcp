@@ -69,6 +69,6 @@ In-memory cache keyed by request parameters with configurable TTL (default: 1 ho
 *   **TypeScript**: Static type safety and developer productivity.
 *   **@modelcontextprotocol/sdk**: The official Model Context Protocol implementation.
 *   **Zod**: Runtime schema definition and validation.
-*   **Pino & Pino-pretty**: High-performance structured logging.
+*   **Pino**: Structured JSON logs on stderr. The dev-only `pino-pretty` transport can be enabled with `LOG_PRETTY=true`.
 *   **Vitest**: Fast unit and integration testing.
 

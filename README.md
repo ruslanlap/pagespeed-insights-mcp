@@ -187,7 +187,7 @@ MCP_AUTH_TOKEN=your-secret npx pagespeed-insights-mcp --http --port 3000 --host 
 | `RETRY_ATTEMPTS` | `3` | Retry count for transient 5xx/network failures (`0–5`). |
 | `CACHE_TTL` | `3600` | In-memory cache TTL in seconds (`60–86400`). |
 | `LOG_LEVEL` | `info` | `trace \| debug \| info \| warn \| error \| fatal` (JSON to `stderr`). |
-| `LOG_PRETTY` | `false` | Set `true` for colorized `pino-pretty` logs during local dev. |
+| `LOG_PRETTY` | `false` | Set `true` for colorized logs when dev dependencies are installed. Otherwise, logs stay JSON on stderr. |
 | `MCP_AUTH_TOKEN` | *(optional)* | Bearer token required on `/mcp` in `--http` mode. |
 | `PAGESPEED_BASELINES_DIR` | *(optional)* | Override baseline storage dir. Without it: `.pagespeed/baselinesDir`, else `<project root>/.pagespeed/`, else `~/.pagespeed-mcp`. |
 | `CHROME_PATH` | *(auto)* | Chrome/Chromium binary path for local Lighthouse (`localhost`). |
