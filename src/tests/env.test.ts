@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const settings = [
-  'GOOGLE_API_KEY', 'LOG_LEVEL', 'MAX_CONCURRENCY', 'REQUEST_TIMEOUT',
+  'GOOGLE_API_KEY', 'LOG_LEVEL', 'LOG_PRETTY', 'MAX_CONCURRENCY', 'REQUEST_TIMEOUT',
   'RETRY_ATTEMPTS', 'CACHE_TTL', 'NODE_ENV',
 ];
 
@@ -18,7 +18,7 @@ describe('server environment boundary', () => {
     const { getEnv, validateEnv } = await import('../env.js');
     expect(() => validateEnv()).not.toThrow();
     expect(getEnv()).toEqual({
-      GOOGLE_API_KEY: 'test-only-key', LOG_LEVEL: 'info', MAX_CONCURRENCY: 3,
+      GOOGLE_API_KEY: 'test-only-key', LOG_LEVEL: 'info', LOG_PRETTY: false, MAX_CONCURRENCY: 3,
       REQUEST_TIMEOUT: 30000, RETRY_ATTEMPTS: 3, CACHE_TTL: 3600, NODE_ENV: 'development',
     });
   });

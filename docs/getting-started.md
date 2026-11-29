@@ -38,7 +38,7 @@ You can run the server directly without manual installation:
 
 ```bash
 export GOOGLE_API_KEY=your-google-api-key
-npx -y -p pino-pretty -p pagespeed-insights-mcp pagespeed-insights-mcp
+npx -y pagespeed-insights-mcp
 ```
 
 ### Option 2: Global Installation
@@ -73,11 +73,14 @@ The server is configured via environment variables.
 | :--- | :--- | :--- | :--- | :--- |
 | `GOOGLE_API_KEY` | Your Google PageSpeed Insights API Key | **Yes** | — | Non-empty string |
 | `LOG_LEVEL` | Logging level | No | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal` |
+| `LOG_PRETTY` | Opt in to human-readable stderr logs when `pino-pretty` is installed | No | `false` | Only `true` enables it |
 | `MAX_CONCURRENCY` | Maximum concurrent requests | No | `3` | `1` – `10` |
 | `REQUEST_TIMEOUT` | HTTP request timeout in milliseconds | No | `30000` | `1000` – `60000` |
 | `RETRY_ATTEMPTS` | Network failure retry attempts | No | `3` | `0` – `5` |
 | `CACHE_TTL` | Cache time-to-live in seconds | No | `3600` | `60` – `86400` |
 | `NODE_ENV` | Runtime environment | No | `development` | `development`, `production`, `test` |
+
+Logs go to stderr as compact JSON by default, regardless of `NODE_ENV`. `pino-pretty` is a development dependency; production installs fall back to JSON even if `LOG_PRETTY=true` is set.
 
 ## Connecting to MCP Clients
 
@@ -94,14 +97,7 @@ Edit your `claude_desktop_config.json`:
   "mcpServers": {
     "pagespeed-insights": {
       "command": "npx",
-      "args": [
-        "-y",
-        "-p",
-        "pino-pretty",
-        "-p",
-        "pagespeed-insights-mcp",
-        "pagespeed-insights-mcp"
-      ],
+      "args": ["-y", "pagespeed-insights-mcp"],
       "env": {
         "GOOGLE_API_KEY": "your-google-api-key-here"
       }
@@ -117,14 +113,7 @@ Add to your MCP configuration (TOML):
 ```toml
 [mcp_servers.pagespeed-insights]
 command = "npx"
-args = [
-  "-y",
-  "-p",
-  "pino-pretty",
-  "-p",
-  "pagespeed-insights-mcp",
-  "pagespeed-insights-mcp"
-]
+args = ["-y", "pagespeed-insights-mcp"]
 env = { GOOGLE_API_KEY = "your-google-api-key-here" }
 ```
 
@@ -135,7 +124,7 @@ Add to `~/.grok/config.toml` (global) or `<repo>/.grok/config.toml` (project-sco
 ```toml
 [mcp_servers.pagespeed-insights]
 command = "npx"
-args = ["-y", "-p", "pino-pretty", "-p", "pagespeed-insights-mcp", "pagespeed-insights-mcp"]
+args = ["-y", "pagespeed-insights-mcp"]
 env = { GOOGLE_API_KEY = "${GOOGLE_API_KEY}" }
 enabled = true
 ```

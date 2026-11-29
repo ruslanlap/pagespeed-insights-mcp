@@ -3,6 +3,7 @@ import { z } from "zod";
 const EnvSchema = z.object({
   GOOGLE_API_KEY: z.string().min(1, "Google API key is required"),
   LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "fatal"]).default("info"),
+  LOG_PRETTY: z.string().optional().transform((value) => value === "true"),
   MAX_CONCURRENCY: z.coerce.number().min(1).max(10).default(3),
   REQUEST_TIMEOUT: z.coerce.number().min(1000).max(60000).default(30000),
   RETRY_ATTEMPTS: z.coerce.number().min(0).max(5).default(3),

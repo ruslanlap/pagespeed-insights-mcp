@@ -87,7 +87,7 @@ Add to your `claude_desktop_config.json`:
   "mcpServers": {
     "pagespeed-insights": {
       "command": "npx",
-      "args": ["-y", "-p", "pino-pretty", "-p", "pagespeed-insights-mcp", "pagespeed-insights-mcp"],
+      "args": ["-y", "pagespeed-insights-mcp"],
       "env": {
         "GOOGLE_API_KEY": "your-google-api-key-here"
       }
@@ -103,18 +103,9 @@ Add to your configuration (TOML):
 ```toml
 [mcp_servers.pagespeed-insights]
 command = "npx"
-args = [
-  "-y",
-  "-p",
-  "pino-pretty",
-  "-p",
-  "pagespeed-insights-mcp",
-  "pagespeed-insights-mcp"
-]
+args = ["-y", "pagespeed-insights-mcp"]
 env = { GOOGLE_API_KEY = "your-google-api-key-here" }
 ```
-
-> **Note:** The `pino-pretty` package is required for proper log formatting. The above configurations ensure it is installed automatically via `npx`.
 
 ### For Grok Build (config.toml)
 
@@ -123,7 +114,7 @@ Add to `~/.grok/config.toml` (global) or `<repo>/.grok/config.toml` (project-sco
 ```toml
 [mcp_servers.pagespeed-insights]
 command = "npx"
-args = ["-y", "-p", "pino-pretty", "-p", "pagespeed-insights-mcp", "pagespeed-insights-mcp"]
+args = ["-y", "pagespeed-insights-mcp"]
 env = { GOOGLE_API_KEY = "${GOOGLE_API_KEY}" }
 enabled = true
 
@@ -139,7 +130,7 @@ enabled = true
 [mcp_servers.pagespeed-insights]
 command = "node"
 args = ["/home/ubuntuvm/Projects/pagespeed-insights-mcp/dist/index.js"]
-env = { GOOGLE_API_KEY = "${GOOGLE_API_KEY}", NODE_ENV = "development" }
+env = { GOOGLE_API_KEY = "${GOOGLE_API_KEY}" }
 ```
 
 Verification inside Grok session:
@@ -290,7 +281,7 @@ curl -sSL https://raw.githubusercontent.com/ruslanlap/pagespeed-insights-mcp/mas
 npm install -g pagespeed-insights-mcp
 
 # Or use without installation
-npx pagespeed-insights-mcp
+npx -y pagespeed-insights-mcp
 ```
 
 #### From GitHub Packages
@@ -320,47 +311,8 @@ export GOOGLE_API_KEY=your-google-api-key
 $env:GOOGLE_API_KEY="your-google-api-key"
 
 # Or pass directly when running
-GOOGLE_API_KEY=your-google-api-key npx pagespeed-insights-mcp
+GOOGLE_API_KEY=your-google-api-key npx -y pagespeed-insights-mcp
 ```
-
-### 📝 MCP Configuration Examples
-
-#### For Claude Desktop (with pino-pretty logging):
-
-```json
-"pagespeed-insights": {
-  "command": "npx",
-  "args": [
-    "-y",
-    "-p",
-    "pino-pretty",
-    "-p",
-    "pagespeed-insights-mcp",
-    "pagespeed-insights-mcp"
-  ],
-  "env": {
-    "GOOGLE_API_KEY": "your-google-api-key-here"
-  }
-}
-```
-
-#### For Codex (with pino-pretty logging):
-
-```toml
-[mcp_servers.pagespeed-insights]
-command = "npx"
-args = [
-  "-y",
-  "-p",
-  "pino-pretty",
-  "-p",
-  "pagespeed-insights-mcp",
-  "pagespeed-insights-mcp"
-]
-env = { GOOGLE_API_KEY = "your-google-api-key-here" }
-```
-
-> **Note:** These examples include `pino-pretty` for better log formatting. For production use without pretty logs, see the [Logging section](#logging--pino-pretty-in-mcp-environments) below.
 
 ### Google Antigravity
 
@@ -567,12 +519,6 @@ Outputs returned to Claude Desktop, Cursor, and Cline feature rich aesthetic for
 
 ## Development
 
-For better log formatting during development, it is recommended to install `pino-pretty` globally:
-
-```bash
-npm install -g pino-pretty
-```
-
 ```bash
 # Development mode
 npm run dev
@@ -586,45 +532,15 @@ npm start
 
 ### Logging / `pino-pretty` in MCP environments
 
-This MCP server uses `pino` for logging and enables the `pino-pretty` transport when `NODE_ENV=development`.
+Logs are compact JSON on stderr by default, regardless of `NODE_ENV`. Stdout is reserved for MCP messages. No extra logging package is required for `npx` or Docker.
 
-- If you **just want it to work with minimal setup** (Claude, Codex, etc.), set:
+For human-readable logs in a source checkout with dev dependencies installed (`npm ci`), opt in:
 
 ```bash
-NODE_ENV=production GOOGLE_API_KEY=your-google-api-key npx pagespeed-insights-mcp
+LOG_PRETTY=true npm run dev
 ```
 
-or in your MCP config:
-
-```jsonc
-"pagespeed-insights": {
-  "command": "npx",
-  "args": ["pagespeed-insights-mcp"],
-  "env": {
-    "GOOGLE_API_KEY": "your-google-api-key-here",
-    "NODE_ENV": "production"
-  }
-}
-```
-
-- If you **want pretty logs in development via `npx`**, you can have `npx` install `pino-pretty` alongside the server:
-
-```jsonc
-"pagespeed-insights": {
-  "command": "npx",
-  "args": [
-    "-y",
-    "-p",
-    "pino-pretty",
-    "-p",
-    "pagespeed-insights-mcp",
-    "pagespeed-insights-mcp"
-  ],
-  "env": {
-    "GOOGLE_API_KEY": "your-google-api-key-here"
-  }
-}
-```
+If `pino-pretty` is not installed, the server keeps writing JSON to stderr.
 
 ## Troubleshooting
 

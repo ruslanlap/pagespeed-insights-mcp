@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import pino from "pino";
 import { getEnv } from "./env.js";
 
@@ -5,31 +6,27 @@ let logger: pino.Logger;
 
 function createLogger(): pino.Logger {
   const env = getEnv();
-  
-  // For MCP servers, we must write logs to stderr to avoid interfering with JSON-RPC on stdout
-  const destination = pino.destination({ 
-    dest: 2, // 2 is stderr
-    sync: false 
-  });
-  
-  return pino({
+  const options: pino.LoggerOptions = {
     level: env.LOG_LEVEL,
-    transport: env.NODE_ENV === "development" ? {
-      target: "pino-pretty",
-      options: {
-        colorize: true,
-        translateTime: "yyyy-mm-dd HH:MM:ss",
-        ignore: "pid,hostname",
-        destination: 2, // Ensure pino-pretty also writes to stderr
-      },
-    } : undefined,
     formatters: {
       level(label) {
         return { level: label };
       },
     },
     timestamp: pino.stdTimeFunctions.isoTime,
-  }, destination);
+  };
+
+  // Keep stdout reserved for MCP JSON-RPC in both modes.
+  if (env.LOG_PRETTY) {
+    try {
+      const pretty = createRequire(import.meta.url)("pino-pretty") as typeof import("pino-pretty");
+      return pino(options, pretty({ destination: 2, colorize: Boolean(process.stderr.isTTY), ignore: "pid,hostname" }));
+    } catch (error) {
+      // Published packages and production images don't install this dev dependency.
+      if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error;
+    }
+  }
+  return pino(options, pino.destination({ dest: 2, sync: false }));
 }
 
 export function getLogger(): pino.Logger {
