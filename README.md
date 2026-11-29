@@ -31,7 +31,7 @@ Get a free API key at [Google Cloud Console](https://developers.google.com/speed
   <img src="https://raw.githubusercontent.com/ruslanlap/pagespeed-insights-mcp/master/assets/2.png" alt="PageSpeed MCP terminal demo" width="48%" />
 </p>
 
-[![GitHub Package Version](https://img.shields.io/github/package-json/v/ruslanlap/pagespeed-insights-mcp?label=github%20package)](https://github.com/ruslanlap/pagespeed-insights-mcp/pkgs/npm/pagespeed-insights-mcp)
+[![GitHub Release](https://img.shields.io/github/v/release/ruslanlap/pagespeed-insights-mcp)](https://github.com/ruslanlap/pagespeed-insights-mcp/releases/latest)
 [![CI](https://github.com/ruslanlap/pagespeed-insights-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ruslanlap/pagespeed-insights-mcp/actions/workflows/ci.yml)
 [![Documentation](https://img.shields.io/badge/docs-online-blue.svg)](https://ruslanlap.github.io/pagespeed-insights-mcp/)
 [![Live Demo](https://img.shields.io/badge/demo-live-blueviolet.svg)](https://ruslanlap.github.io/pagespeed-insights-mcp/demo/)
@@ -194,7 +194,7 @@ We have comprehensive documentation available online.
 
 ## 📝 Release Notes
 
-Current release: see the version badges at the top of this README.
+Check the [latest GitHub release](https://github.com/ruslanlap/pagespeed-insights-mcp/releases/latest), [public npm package](https://www.npmjs.com/package/pagespeed-insights-mcp), and [GitHub Packages version](https://github.com/users/ruslanlap/packages/npm/package/pagespeed-insights-mcp) (private; authorized access required) separately. Registries can take time to reflect a new release. Docker images are built in CI, but pushing to the private GHCR package requires `ENABLE_GHCR_PUBLISH=true`.
 
 ### Latest Highlights:
 
@@ -217,16 +217,16 @@ Current release: see the version badges at the top of this README.
     - `pagespeed://baselines`: Locally recorded performance baselines for regression tracking.
 
 - **🧪 Enterprise-Grade Test Suite & Resilience**:
-  - Expanded test coverage across **21 test suites** and **304 tests** (100% passing).
+  - Test coverage spans formatters, MCP resources, baselines, and tool behavior.
   - High coverage standards: **96.43% statements**, **85.82% branch coverage** (`100%` on formatters, resources, and baselines).
   - Clean, single-run execution across CI and `prepublishOnly` (`lint`, `typecheck`, `test`, `build`).
 
 - **v2 Core Architecture**:
   - Six workflow-oriented `pagespeed_*` tools replace the former 19 v1 endpoint-shaped tools; all data tools support Markdown or JSON with structured results.
 
-> The badges at the top of this README update **automatically** on every release (npm version, GitHub package version, downloads). No manual edits needed.
+> The npm and GitHub Release badges track their respective sources automatically; the GitHub Release badge does not report the GitHub Packages version.
 
-For the complete release history, see [`CHANGELOG.md`](./CHANGELOG.md).
+For per-version notes, see [GitHub Releases](https://github.com/ruslanlap/pagespeed-insights-mcp/releases). For older notes, see [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## 🎯 Why You Need This
 
