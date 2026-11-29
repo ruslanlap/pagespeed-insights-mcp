@@ -1060,44 +1060,51 @@ export class PageSpeedInsightsServer {
       const input = BatchAnalysisSchema.parse(args);
       logger.info({ urlCount: input.urls.length }, "Starting parallel batch analysis");
 
-      const results = await Promise.all(
-        input.urls.map(async (url, i): Promise<{ url: string; result?: any; error?: string }> => {
-          try {
-            logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
+      const analyze = async (url: string, i: number): Promise<{ url: string; result?: any; error?: string }> => {
+        try {
+          logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
 
-            const result = await this.client.analyzePageSpeed(
-              {
-                url,
-                strategy: input.strategy,
-                category: input.category,
-                locale: input.locale,
-                ...(input.engine ? { engine: input.engine } : {}),
-                ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
-              },
-              correlationId
-            );
-
-            this.client.notifyProgress();
-            return {
+          const result = await this.client.analyzePageSpeed(
+            {
               url,
-              result:
-                input.report === "full"
-                  ? this.formatAnalysisReport(result, {
-                      url,
-                      strategy: input.strategy,
-                      category: input.category,
-                      locale: input.locale,
-                    })
-                  : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
-            };
-          } catch (error) {
-            const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-            logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
-            this.client.notifyProgress();
-            return { url, error: urlErrorMessage };
-          }
-        })
-      );
+              strategy: input.strategy,
+              category: input.category,
+              locale: input.locale,
+              ...(input.engine ? { engine: input.engine } : {}),
+              ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+            },
+            correlationId
+          );
+
+          return {
+            url,
+            result:
+              input.report === "full"
+                ? this.formatAnalysisReport(result, {
+                    url,
+                    strategy: input.strategy,
+                    category: input.category,
+                    locale: input.locale,
+                  })
+                : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
+          };
+        } catch (error) {
+          const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+          logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
+          return { url, error: urlErrorMessage };
+        } finally {
+          this.client.notifyProgress();
+        }
+      };
+
+      // Only matching URLs wait for an earlier entry to populate the cache.
+      const pending = new Map<string, ReturnType<typeof analyze>>();
+      const results = await Promise.all(input.urls.map((url, i) => {
+        const previous = pending.get(url);
+        const next = previous ? previous.then(() => analyze(url, i)) : analyze(url, i);
+        pending.set(url, next);
+        return next;
+      }));
 
       return {
         content: [

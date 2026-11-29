@@ -175,14 +175,20 @@ export class PageSpeedClient {
     onRunComplete?: () => void
   ): Promise<PageSpeedInsightsResponse> {
     if (input.strategy === "both") {
-      const [mobile, desktop] = await Promise.all([
-        this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
-        this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
-      ]);
-      return {
-        ...mobile,
-        desktopResult: desktop,
-      };
+      const group = new AbortController();
+      const onProgress = this.requestContext.getStore()?.onProgress;
+      return this.withSignal(this.requestSignal(group), async () => {
+        try {
+          const [mobile, desktop] = await Promise.all([
+            this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
+            this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
+          ]);
+          return { ...mobile, desktopResult: desktop };
+        } catch (error) {
+          group.abort();
+          throw error;
+        }
+      }, onProgress);
     }
 
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
