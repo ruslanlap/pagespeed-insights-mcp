@@ -1,40 +1,79 @@
+import type { MultirunResult } from './multirun.js';
+
 export interface PageSpeedInsightsRequest {
   url: string;
   strategy?: 'mobile' | 'desktop';
-  category?: ('performance' | 'accessibility' | 'best-practices' | 'seo' | 'pwa')[];
+  category?: ('performance' | 'accessibility' | 'best-practices' | 'seo')[];
   locale?: string;
+}
+
+export interface CruxMetricHistogramBin {
+  start: number;
+  end?: number;
+  density: number;
+}
+
+export interface CruxMetricData {
+  histogram: CruxMetricHistogramBin[];
+  percentiles: {
+    p75: number | string;
+    p50?: number | string;
+    p25?: number | string;
+  };
 }
 
 export interface CruxRecord {
   record?: {
     key: {
-      url: string;
+      url?: string;
+      origin?: string;
       formFactor: string;
     };
     metrics: {
-      [key: string]: {
-        histogram: Array<{
-          start: number;
-          end?: number;
-          density: number;
-        }>;
-        percentiles: {
-          p75: number;
-          p50?: number;
-          p25?: number;
-        };
-      };
+      [key: string]: CruxMetricData;
+    };
+    collectionPeriod?: {
+      firstDate: { year: number; month: number; day: number };
+      lastDate: { year: number; month: number; day: number };
     };
   };
 }
 
+export interface CruxHistoryMetricData {
+  histogramTimeseries?: Array<{
+    start: number;
+    end?: number;
+    densities: number[];
+  }>;
+  percentilesTimeseries?: {
+    p75s: Array<number | string | null>;
+  };
+}
+
+export interface CruxHistoryRecord {
+  record?: {
+    key: {
+      url?: string;
+      origin?: string;
+      formFactor?: string;
+    };
+    metrics: Record<string, CruxHistoryMetricData>;
+    collectionPeriods?: Array<{
+      firstDate: { year: number; month: number; day: number };
+      lastDate: { year: number; month: number; day: number };
+    }>;
+  };
+}
+
 export interface PerformanceBudget {
+  performanceScore?: number;
   lcp?: number;
-  fid?: number;
   cls?: number;
+  tbt?: number;
   fcp?: number;
   si?: number;
-  tbt?: number;
+  ttfb?: number;
+  totalByteWeight?: number;
 }
 
 export interface ComparisonResult {
@@ -62,6 +101,7 @@ export interface PageSpeedInsightsResponse {
   kind?: string;
   id?: string;
   desktopResult?: PageSpeedInsightsResponse;
+  multirun?: MultirunResult;
   loadingExperience?: {
     id: string;
     metrics: Record<string, any>;
@@ -323,9 +363,12 @@ export interface MCP_Config {
 export interface AnalyzePageSpeedInput {
   url: string;
   strategy: 'mobile' | 'desktop' | 'both';
-  category?: ('performance' | 'accessibility' | 'best-practices' | 'seo' | 'pwa')[];
+  category?: ('performance' | 'accessibility' | 'best-practices' | 'seo')[];
   locale: string;
   runs?: number;
+  engine?: 'auto' | 'psi' | 'local';
+  extraHeaders?: Record<string, string>;
+  allowSupersetCache?: boolean;
 }
 
 export interface CruxSummaryInput {
@@ -337,5 +380,5 @@ export interface CompareUrlsInput {
   urlA: string;
   urlB: string;
   strategy: 'mobile' | 'desktop' | 'both';
-  categories?: ('performance' | 'accessibility' | 'best-practices' | 'seo' | 'pwa')[];
+  categories?: ('performance' | 'accessibility' | 'best-practices' | 'seo')[];
 }

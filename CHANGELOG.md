@@ -2,6 +2,29 @@
 
 GitHub Releases is the source of truth for [current release notes](https://github.com/ruslanlap/pagespeed-insights-mcp/releases/latest) and [version history](https://github.com/ruslanlap/pagespeed-insights-mcp/releases). The sections below are historical notes.
 
+## [2.4.0](https://github.com/ruslanlap/pagespeed-insights-mcp/compare/v2.3.1...v2.4.0) (2026-11-29)
+
+### Features
+
+* **local-lighthouse:** add hybrid analysis engine (`engine: "auto" | "psi" | "local"`) that automatically routes `localhost`, loopback, RFC1918 private IPs, and `.local`/`.internal`/`.test` URLs to local Chrome + Lighthouse CLI, with `extraHeaders` support for auth-protected staging and instant local multiruns without the 65-second cloud cache wait.
+* **recommendations:** expand recommendations engine from 18 to 48 Lighthouse 12/13 audits (including `server-response-time`, `document-latency-insight`, `bootup-time`, `mainthread-work-breakdown`, `dom-size`, `font-display`, `uses-long-cache-ttl`, `lcp-discovery-insight`, `lcp-breakdown-insight`, `cls-culprits-insight`, `forced-reflow-insight`), attach concrete offending URLs/DOM selectors (`evidence`) and `stackPacks` framework advice, and add `workspaceDir` source file mapping (`file:line`).
+* **visual:** return native MCP `image` content blocks (final viewport screenshot + filmstrip keyframes) and LCP/CLS element bounding-box coordinates in `pagespeed_diagnose_page` (`focus="visual"`), with bounded valid-JSON truncation in `responseFormat="json"`.
+* **crux:** add CrUX History API support (`includeHistory: true` on `pagespeed_get_field_data`) with multi-week rolling trend tables and peak regression dates, add `Good / Needs Improvement / Poor` distribution histograms, surface LCP image subparts and navigation types, and unify page/origin badge formatting.
+* **budgets & cli:** wire up `PerformanceBudget` validation (`performanceScore`, `lcp`, `cls`, `tbt`, `fcp`, `si`, `ttfb`, `totalByteWeight`), `.pagespeed.json` project config, git-committable `.pagespeed/baselines.json` detection, and a CI gate subcommand (`pagespeed-insights-mcp check <url>`) with PR-ready Markdown/JSON output and `0`/`1`/`2` exit codes.
+* **http:** add stateless Streamable HTTP MCP transport (`--http --port <n> --host <h>`) with `/mcp`, `/health`, and optional constant-time Bearer auth via `MCP_AUTH_TOKEN`.
+* **resources:** add dynamic MCP resource template `pagespeed://baseline/{strategy}/{encodedUrl}`.
+
+### Performance & Reliability
+
+* **onboarding:** make `GOOGLE_API_KEY` optional at startup (zero-config stdio/HTTP handshake, anonymous PSI quota with actionable `429` hint, lazy key check for CrUX) and default `NODE_ENV` to `"production"` with clean JSON logs on `stderr` (`LOG_PRETTY=true` opt-in).
+* **concurrency:** run `pagespeed_analyze_batch` and `strategy: "both"` concurrently under `MAX_CONCURRENCY`, emit per-URL progress notifications, replace global `globalThis.__psiProgress` with request-scoped `AsyncLocalStorage`, and release `p-limit` slots during the 65-second multirun cooldown.
+* **cache:** add superset cache reuse (`findPSISuperset`) so `pagespeed_diagnose_page` instantly reuses fresh multi-category `pagespeed_analyze_page` results.
+
+### Changed & Fixed
+
+* **cwv:** replace deprecated `FID` with `TBT` (INP lab proxy) in analysis reports, remove deprecated `pwa` category from input schemas, and coerce string CLS p75 values (e.g. `"0.05"`) in `evaluateMetric`.
+* **docs & security:** streamline `README.md`, update `server.json` (`GOOGLE_API_KEY` optional), simplify client configs, and update `SECURITY.md` for `2.x`, `--http`, and local Lighthouse boundaries.
+
 ## Earlier development highlights
 
 ### Features

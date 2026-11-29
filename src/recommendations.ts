@@ -1,5 +1,6 @@
-import type { PageSpeedInsightsResponse } from "./types.js";
+import type { PageSpeedInsightsResponse, StackPack } from "./types.js";
 import { renderScoreBar, getScoreRating } from "./formatters.js";
+import { findWorkspaceMatches } from "./workspace-mapper.js";
 
 export interface Recommendation {
   id: string;
@@ -12,6 +13,9 @@ export interface Recommendation {
   potentialSavings?: string;
   howToFix: string[];
   moreInfo?: string;
+  evidence?: string[];
+  frameworkAdvice?: string[];
+  sourceMatches?: string[];
 }
 
 export interface RecommendationReport {
@@ -27,6 +31,10 @@ export interface RecommendationReport {
     lowPriority: number;
     estimatedImpact: string;
   };
+}
+
+export interface GenerateRecommendationsOptions {
+  workspaceDir?: string;
 }
 
 export class PerformanceRecommendationsEngine {
@@ -149,6 +157,315 @@ export class PerformanceRecommendationsEngine {
       ],
       moreInfo: 'Lazy loading images improves initial page load time'
     }],
+    // Expanded Lighthouse 12/13 performance & diagnostic audits
+    ['server-response-time', {
+      title: '⏱️ Reduce initial server response time (TTFB)',
+      impact: 'high',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Enable edge/CDN full-page or stale-while-revalidate caching for HTML responses',
+        'Eliminate slow upstream API/database queries before first byte flush',
+        'Enable HTTP/2 or HTTP/3 and TLS session resumption on the origin',
+        'Stream SSR HTML early instead of blocking on non-critical data'
+      ],
+      moreInfo: 'Every millisecond of TTFB directly delays FCP and LCP'
+    }],
+    ['document-latency-insight', {
+      title: '⏱️ Reduce document request latency',
+      impact: 'high',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Avoid server-side redirect chains on the landing document URL',
+        'Serve HTML from CDN cache or optimize backend SSR rendering',
+        'Ensure Brotli/Gzip compression is enabled on the HTML document'
+      ],
+      moreInfo: 'Lighthouse 13 document-latency-insight combines redirects, TTFB, and document compression'
+    }],
+    ['bootup-time', {
+      title: '⚙️ Reduce JavaScript execution time',
+      impact: 'high',
+      effort: 'high',
+      category: 'performance',
+      howToFix: [
+        'Code-split large bundles so non-critical routes/widgets load on demand',
+        'Break up long main-thread tasks (>50 ms) with scheduler.yield()',
+        'Audit heavy runtime dependencies and replace with lighter alternatives'
+      ],
+      moreInfo: 'Heavy JS parse, compile, and execution blocks main-thread responsiveness (TBT/INP)'
+    }],
+    ['mainthread-work-breakdown', {
+      title: '🧵 Minimize main-thread work',
+      impact: 'high',
+      effort: 'high',
+      category: 'performance',
+      howToFix: [
+        'Defer third-party scripts and non-critical hydration work',
+        'Reduce excessive style recalculations and forced synchronous layouts',
+        'Move CPU-intensive parsing or computations into Web Workers'
+      ],
+      moreInfo: 'Reducing main-thread work directly improves Total Blocking Time and Interaction to Next Paint'
+    }],
+    ['dom-size', {
+      title: '🌳 Avoid an excessive DOM size',
+      impact: 'medium',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Virtualize long lists and tables instead of rendering thousands of offscreen nodes',
+        'Lazy-render collapsed tabs, modals, and below-the-fold sections',
+        'Remove redundant wrapper elements from component templates'
+      ],
+      moreInfo: 'Large DOM trees increase memory footprint and style/layout recalculation cost'
+    }],
+    ['dom-size-insight', {
+      title: '🌳 Optimize DOM size and depth',
+      impact: 'medium',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Window or virtualize large lists/grids to keep live DOM nodes below ~1,400',
+        'Flatten deeply nested component wrappers and prune hidden offscreen subtrees'
+      ],
+      moreInfo: 'Excessive DOM nodes slow down layout, paint, and INP interactions'
+    }],
+    ['font-display', {
+      title: '🔤 Ensure text remains visible during webfont load',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Add font-display: swap (or optional) to @font-face declarations',
+        'Preload only critical above-the-fold woff2 font files',
+        'Match fallback system font metrics with size-adjust to avoid layout shifts'
+      ],
+      moreInfo: 'font-display: swap prevents invisible text (FOIT) and speeds up FCP/LCP for text'
+    }],
+    ['font-display-insight', {
+      title: '🔤 Optimize webfont display behavior',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Set font-display: swap or optional on custom webfont rules',
+        'Subset fonts to required unicode-range characters and serve WOFF2'
+      ],
+      moreInfo: 'Blocking font loads delay visible text rendering'
+    }],
+    ['uses-long-cache-ttl', {
+      title: '💾 Serve static assets with an efficient cache policy',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Set Cache-Control: public, max-age=31536000, immutable for content-hashed assets',
+        'Ensure CDN or origin preserves long cache lifetimes on JS, CSS, fonts, and images'
+      ],
+      moreInfo: 'Strong caching eliminates redundant downloads on repeat visits'
+    }],
+    ['cache-insight', {
+      title: '💾 Improve static asset caching',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Configure long-lived immutable Cache-Control headers for fingerprinted static files',
+        'Use content hashes in filenames so browsers can safely cache assets for 1 year'
+      ],
+      moreInfo: 'Lighthouse 13 cache-insight identifies repeat-visit bytes wasted due to short TTLs'
+    }],
+    ['modern-image-formats', {
+      title: '🖼️ Serve images in next-gen formats (AVIF/WebP)',
+      impact: 'medium',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Transcode JPEG/PNG photos to AVIF or WebP in your build or image CDN',
+        'Use <picture> with type="image/avif" and type="image/webp" fallbacks'
+      ],
+      moreInfo: 'AVIF and WebP offer superior compression compared to PNG and JPEG'
+    }],
+    ['uses-optimized-images', {
+      title: '🖼️ Efficiently encode and compress images',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Re-encode oversized raster images at quality 75-85 and strip metadata',
+        'Enable automatic image optimization via CDN or framework Image component'
+      ],
+      moreInfo: 'Compressing images saves bandwidth and speeds up LCP image download'
+    }],
+    ['largest-contentful-paint-element', {
+      title: '🎯 Optimize Largest Contentful Paint (LCP) element',
+      impact: 'high',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Ensure the LCP image is directly discoverable in initial HTML (not JS-injected)',
+        'Add fetchpriority="high" on the LCP <img> element and avoid loading="lazy"',
+        'Inline critical styles needed to lay out the hero element'
+      ],
+      moreInfo: 'Optimizing the specific LCP node yields direct LCP improvements'
+    }],
+    ['lcp-discovery-insight', {
+      title: '🔎 Make the LCP image discoverable immediately',
+      impact: 'high',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Render the LCP <img> with a static src/srcset in the initial HTML document',
+        'Add fetchpriority="high" and remove loading="lazy" from the hero image',
+        'Avoid hiding the LCP image behind CSS background-image or client-only JS'
+      ],
+      moreInfo: 'Preload scanner discovery + fetchpriority="high" cuts LCP resource load delay'
+    }],
+    ['lcp-breakdown-insight', {
+      title: '📊 Reduce bottlenecks in LCP sub-parts',
+      impact: 'high',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Target the slowest LCP phase: TTFB, Resource Load Delay, Resource Load Duration, or Element Render Delay',
+        'Preconnect/preload critical hero assets and avoid render-blocking CSS/JS before hero paint'
+      ],
+      moreInfo: 'Breaking LCP into its 4 phases pinpoints whether server, network, or rendering is the bottleneck'
+    }],
+    ['lcp-lazy-loaded', {
+      title: '🚨 Remove lazy loading from the LCP image',
+      impact: 'high',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Remove loading="lazy" from the above-the-fold hero/LCP image',
+        'Add fetchpriority="high" so the browser prioritizes downloading it'
+      ],
+      moreInfo: 'Lazy loading above-the-fold images artificially delays Largest Contentful Paint'
+    }],
+    ['prioritize-lcp-image', {
+      title: '⚡ Preload and prioritize the LCP image',
+      impact: 'high',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Add <link rel="preload" as="image"> or fetchpriority="high" for the LCP resource',
+        'Ensure the hero image URL is present in SSR HTML'
+      ],
+      moreInfo: 'Early prioritization eliminates resource load delay for the LCP image'
+    }],
+    ['layout-shift-elements', {
+      title: '📐 Fix elements causing Cumulative Layout Shift (CLS)',
+      impact: 'high',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Reserve explicit width/height or CSS aspect-ratio for shifting media and embeds',
+        'Reserve fixed space for banners, cookie notices, or async slots above the fold',
+        'Animate with CSS transform instead of layout properties'
+      ],
+      moreInfo: 'Eliminating unexpected shifts stabilizes visual layout (CLS <= 0.1)'
+    }],
+    ['cls-culprits-insight', {
+      title: '📐 Resolve layout shift culprits (CLS)',
+      impact: 'high',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Add explicit width/height or aspect-ratio to shifting images, iframes, and ad containers',
+        'Avoid inserting dynamic UI above existing content without reserving space',
+        'Ensure webfont swaps do not drastically alter line wrapping'
+      ],
+      moreInfo: 'Lighthouse 13 cls-culprits-insight pinpoints the exact DOM nodes shifting on load'
+    }],
+    ['unsized-images', {
+      title: '📏 Set explicit width and height on image elements',
+      impact: 'high',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Include intrinsic width and height attributes on all <img> tags',
+        'Combine with CSS height: auto or aspect-ratio so the browser reserves layout space early'
+      ],
+      moreInfo: 'Missing image dimensions are one of the most common causes of CLS'
+    }],
+    ['forced-reflow-insight', {
+      title: '🔄 Eliminate forced synchronous layouts (reflows)',
+      impact: 'medium',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Batch DOM reads (offsetHeight, getBoundingClientRect) before performing DOM writes',
+        'Use requestAnimationFrame for visual style mutations instead of interleaving reads/writes'
+      ],
+      moreInfo: 'Forced reflows block the main thread and degrade INP responsiveness'
+    }],
+    ['duplicated-javascript', {
+      title: '♻️ Remove duplicate modules in JavaScript bundles',
+      impact: 'medium',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Deduplicate shared dependencies across chunks in your bundler configuration',
+        'Align package versions so multiple copies are not bundled'
+      ],
+      moreInfo: 'Duplicated JavaScript wastes transfer bytes and parse time'
+    }],
+    ['legacy-javascript', {
+      title: '📜 Avoid serving legacy JavaScript to modern browsers',
+      impact: 'medium',
+      effort: 'medium',
+      category: 'performance',
+      howToFix: [
+        'Update Browserslist targets to modern browsers to drop unnecessary ES5 polyfills',
+        'Check Babel/SWC/TypeScript target settings so modern syntax is preserved'
+      ],
+      moreInfo: 'Modern browsers natively support ES2020+ features without heavy polyfills'
+    }],
+    ['third-party-summary', {
+      title: '🔌 Reduce the impact of third-party code',
+      impact: 'medium',
+      effort: 'high',
+      category: 'performance',
+      howToFix: [
+        'Defer or lazy-load non-essential analytics, chat widgets, and marketing pixels',
+        'Self-host critical third-party scripts or offload tags with Partytown/server-side tagging'
+      ],
+      moreInfo: 'Third-party scripts frequently consume significant main-thread time'
+    }],
+    ['third-party-facades', {
+      title: '🎭 Lazy load third-party embeds with facades',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Replace heavy YouTube, Vimeo, or map embeds with lightweight static facades',
+        'Load the full iframe only on user hover or click'
+      ],
+      moreInfo: 'Facades defer megabytes of third-party JS until user interaction'
+    }],
+    ['redirects', {
+      title: '🔀 Avoid multiple page redirects',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Point links directly to the final canonical https/www URL',
+        'Eliminate multi-hop HTTP -> HTTPS -> trailing-slash redirects at the edge'
+      ],
+      moreInfo: 'Each redirect adds an extra network round-trip before HTML begins downloading'
+    }],
+    ['uses-rel-preconnect', {
+      title: '🔗 Preconnect to required critical origins',
+      impact: 'medium',
+      effort: 'low',
+      category: 'performance',
+      howToFix: [
+        'Add <link rel="preconnect" href="..."> for top 1-3 critical CDN/font origins',
+        'Avoid overusing preconnect on low-priority domains'
+      ],
+      moreInfo: 'Preconnecting warms DNS, TCP, and TLS handshakes early'
+    }],
     // Lighthouse 13+ insight audit IDs — map onto existing guidance.
     ['image-delivery-insight', {
       title: '🖼️ Optimize image delivery',
@@ -242,6 +559,27 @@ export class PerformanceRecommendationsEngine {
       ],
       moreInfo: 'Alt text is essential for screen readers and SEO'
     }],
+    ['button-name', {
+      title: '🔘 Ensure buttons have an accessible name',
+      impact: 'high',
+      effort: 'low',
+      category: 'accessibility',
+      howToFix: [
+        'Add visible text or aria-label to icon-only <button> elements',
+        'Avoid empty buttons whose meaning relies solely on CSS background icons'
+      ],
+      moreInfo: 'Screen readers announce unnamed buttons simply as "button"'
+    }],
+    ['html-has-lang', {
+      title: '🌐 Add a valid lang attribute to <html>',
+      impact: 'medium',
+      effort: 'low',
+      category: 'accessibility',
+      howToFix: [
+        'Set <html lang="en"> (or appropriate BCP-47 tag) in the root document template'
+      ],
+      moreInfo: 'Assistive technologies rely on html[lang] to choose the right pronunciation profile'
+    }],
     // SEO audits
     ['meta-description', {
       title: '📝 Add meta description',
@@ -268,10 +606,23 @@ export class PerformanceRecommendationsEngine {
         'Use consistent title structure across site'
       ],
       moreInfo: 'Page titles are crucial for search rankings and user experience'
+    }],
+    ['link-text', {
+      title: '🔗 Use descriptive anchor link text',
+      impact: 'medium',
+      effort: 'low',
+      category: 'seo',
+      howToFix: [
+        'Replace generic anchor copy ("click here", "learn more") with descriptive phrases'
+      ],
+      moreInfo: 'Descriptive link text helps search engines and screen-reader users understand link destinations'
     }]
   ]);
 
-  generateRecommendations(data: PageSpeedInsightsResponse): RecommendationReport {
+  generateRecommendations(
+    data: PageSpeedInsightsResponse,
+    options?: GenerateRecommendationsOptions
+  ): RecommendationReport {
     const lighthouse = data.lighthouseResult;
     if (!lighthouse) {
       throw new Error('No Lighthouse data available');
@@ -321,6 +672,13 @@ export class PerformanceRecommendationsEngine {
       const baseRecommendation = this.auditMappings.get(auditId);
       if (!baseRecommendation) return;
 
+      const { evidence, tokens } = this.extractAuditEvidence(audit);
+      const frameworkAdvice = this.extractFrameworkAdvice(lighthouse.stackPacks, auditId);
+      const sourceMatches =
+        options?.workspaceDir && tokens.length > 0
+          ? findWorkspaceMatches(options.workspaceDir, tokens)
+          : [];
+
       const recommendation: Recommendation = {
         id: auditId,
         title: baseRecommendation.title || audit.title,
@@ -331,7 +689,10 @@ export class PerformanceRecommendationsEngine {
         category: baseRecommendation.category || 'performance',
         potentialSavings: audit.displayValue || undefined,
         howToFix: baseRecommendation.howToFix || ['Check Lighthouse documentation for specific guidance'],
-        moreInfo: baseRecommendation.moreInfo
+        moreInfo: baseRecommendation.moreInfo,
+        ...(evidence.length > 0 ? { evidence } : {}),
+        ...(frameworkAdvice.length > 0 ? { frameworkAdvice } : {}),
+        ...(sourceMatches.length > 0 ? { sourceMatches } : {}),
       };
 
       recommendations.push(recommendation);
@@ -355,6 +716,134 @@ export class PerformanceRecommendationsEngine {
       quickWins,
       summary
     };
+  }
+
+  private flattenAuditItems(items: any[]): any[] {
+    const out: any[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      if (Array.isArray(item.items)) {
+        out.push(...this.flattenAuditItems(item.items));
+      } else if (Array.isArray(item.value?.items)) {
+        out.push(...this.flattenAuditItems(item.value.items));
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  private extractAuditEvidence(audit: any): { evidence: string[]; tokens: string[] } {
+    const rawItems = audit?.details?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return { evidence: [], tokens: [] };
+    }
+
+    const flatItems = this.flattenAuditItems(rawItems);
+    const evidence: string[] = [];
+    const tokens: string[] = [];
+    const seen = new Set<string>();
+
+    const addEvidence = (line: string) => {
+      const cleaned = line.trim();
+      if (cleaned && !seen.has(cleaned) && evidence.length < 5) {
+        seen.add(cleaned);
+        evidence.push(cleaned);
+      }
+    };
+
+    for (const item of flatItems) {
+      if (evidence.length >= 5 && tokens.length >= 10) break;
+
+      if (typeof item.url === 'string' && item.url) {
+        tokens.push(item.url);
+        const parts: string[] = [item.url];
+        const stats: string[] = [];
+        if (typeof item.wastedBytes === 'number' && item.wastedBytes > 0) {
+          stats.push(`save ${(item.wastedBytes / 1024).toFixed(1)} KB`);
+        }
+        if (typeof item.wastedMs === 'number' && item.wastedMs > 0) {
+          stats.push(`save ${Math.round(item.wastedMs)} ms`);
+        }
+        if (typeof item.total === 'number' && item.total > 0) {
+          stats.push(`${Math.round(item.total)} ms total`);
+        }
+        if (typeof item.totalBytes === 'number' && item.totalBytes > 0 && stats.length === 0) {
+          stats.push(`${(item.totalBytes / 1024).toFixed(1)} KB`);
+        }
+        if (stats.length > 0) {
+          parts.push(`(${stats.join(', ')})`);
+        }
+        addEvidence(parts.join(' '));
+        continue;
+      }
+
+      if (item.node?.type === 'node' || item.node?.selector || item.node?.snippet) {
+        const selector = item.node.selector || '';
+        const snippet = item.node.snippet || '';
+        if (selector) tokens.push(selector);
+        if (snippet) tokens.push(snippet);
+        const scorePart = typeof item.score === 'number' ? ` (shift: ${item.score.toFixed(3)})` : '';
+        const label = selector
+          ? `\`${selector}\`${scorePart}${snippet ? ` — ${String(snippet).slice(0, 80)}` : ''}`
+          : String(snippet).slice(0, 100);
+        addEvidence(label);
+        continue;
+      }
+
+      if (typeof item.entity === 'string' && item.entity) {
+        tokens.push(item.entity);
+        const details: string[] = [];
+        if (typeof item.mainThreadTime === 'number' && item.mainThreadTime > 0) {
+          details.push(`${Math.round(item.mainThreadTime)} ms main-thread`);
+        }
+        if (typeof item.transferSize === 'number' && item.transferSize > 0) {
+          details.push(`${(item.transferSize / 1024).toFixed(1)} KB`);
+        }
+        addEvidence(details.length > 0 ? `${item.entity} (${details.join(', ')})` : item.entity);
+        continue;
+      }
+
+      if (typeof item.source === 'string' && item.source) {
+        tokens.push(item.source);
+        const suffix = typeof item.wastedBytes === 'number' && item.wastedBytes > 0
+          ? ` (${(item.wastedBytes / 1024).toFixed(1)} KB wasted)`
+          : '';
+        addEvidence(`${item.source}${suffix}`);
+        continue;
+      }
+
+      if (typeof item.subpart === 'string' && typeof item.duration === 'number') {
+        addEvidence(`${item.subpart}: ${Math.round(item.duration)} ms`);
+        continue;
+      }
+
+      if (typeof item.groupLabel === 'string' && typeof item.duration === 'number') {
+        addEvidence(`${item.groupLabel}: ${Math.round(item.duration)} ms`);
+        continue;
+      }
+
+      if (typeof item.statistic === 'string' && item.value !== undefined) {
+        addEvidence(`${item.statistic}: ${item.value}`);
+      }
+    }
+
+    return { evidence, tokens };
+  }
+
+  private extractFrameworkAdvice(
+    stackPacks: StackPack[] | undefined,
+    auditId: string
+  ): string[] {
+    if (!Array.isArray(stackPacks)) return [];
+    const advice: string[] = [];
+    for (const pack of stackPacks) {
+      const desc = pack?.descriptions?.[auditId];
+      if (typeof desc === 'string' && desc.trim()) {
+        advice.push(`[${pack.title}] ${desc.trim()}`);
+      }
+    }
+    return advice;
   }
 
   private calculatePriority(audit: any, baseRec: Partial<Recommendation>, weight?: number): number {
@@ -445,6 +934,16 @@ export class PerformanceRecommendationsEngine {
         output += `**How to fix:**\n`;
         rec.howToFix.forEach(fix => output += `- ${fix}\n`);
         output += `\n`;
+        if (rec.evidence && rec.evidence.length > 0) {
+          output += `**Concrete Evidence:**\n`;
+          rec.evidence.forEach(ev => output += `- ${ev}\n`);
+          output += `\n`;
+        }
+        if (rec.sourceMatches && rec.sourceMatches.length > 0) {
+          output += `**Workspace Source Files:**\n`;
+          rec.sourceMatches.forEach(m => output += `- \`${m}\`\n`);
+          output += `\n`;
+        }
         if (rec.potentialSavings) {
           output += `**Potential Savings:** ${rec.potentialSavings}\n\n`;
         }
@@ -465,6 +964,21 @@ export class PerformanceRecommendationsEngine {
       output += `${rec.description}\n\n`;
       output += `**Action Steps:**\n`;
       rec.howToFix.slice(0, 3).forEach(fix => output += `- ${fix}\n`);
+
+      if (rec.evidence && rec.evidence.length > 0) {
+        output += `\n**Concrete Evidence:**\n`;
+        rec.evidence.forEach(ev => output += `- ${ev}\n`);
+      }
+
+      if (rec.frameworkAdvice && rec.frameworkAdvice.length > 0) {
+        output += `\n**Framework Guidance:**\n`;
+        rec.frameworkAdvice.forEach(tip => output += `- ${tip}\n`);
+      }
+
+      if (rec.sourceMatches && rec.sourceMatches.length > 0) {
+        output += `\n**Workspace Source Files:**\n`;
+        rec.sourceMatches.forEach(m => output += `- \`${m}\`\n`);
+      }
       
       if (rec.moreInfo) {
         output += `\n*💡 ${rec.moreInfo}*\n`;

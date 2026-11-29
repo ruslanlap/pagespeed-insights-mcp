@@ -1,10 +1,21 @@
 import pino from "pino";
+import { createRequire } from "module";
 import { getEnv } from "./env.js";
 
 let logger: pino.Logger;
 
+function canUsePrettyTransport(): boolean {
+  try {
+    createRequire(import.meta.url).resolve("pino-pretty");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function createLogger(): pino.Logger {
   const env = getEnv();
+  const usePretty = env.LOG_PRETTY === "true" && canUsePrettyTransport();
   
   // For MCP servers, we must write logs to stderr to avoid interfering with JSON-RPC on stdout
   const destination = pino.destination({ 
@@ -14,7 +25,7 @@ function createLogger(): pino.Logger {
   
   return pino({
     level: env.LOG_LEVEL,
-    transport: env.NODE_ENV === "development" ? {
+    transport: usePretty ? {
       target: "pino-pretty",
       options: {
         colorize: true,

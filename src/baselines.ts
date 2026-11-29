@@ -23,8 +23,14 @@ export interface Baselines {
 }
 
 function baselinesPath(): string {
-  const root = process.env.PAGESPEED_BASELINES_DIR || join(homedir(), ".pagespeed-mcp");
-  return join(root, "baselines.json");
+  if (process.env.PAGESPEED_BASELINES_DIR) {
+    return join(process.env.PAGESPEED_BASELINES_DIR, "baselines.json");
+  }
+  const projectDir = join(process.cwd(), ".pagespeed");
+  if (existsSync(projectDir)) {
+    return join(projectDir, "baselines.json");
+  }
+  return join(homedir(), ".pagespeed-mcp", "baselines.json");
 }
 
 function load(): Baselines {

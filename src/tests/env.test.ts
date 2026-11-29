@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const settings = [
   'GOOGLE_API_KEY', 'LOG_LEVEL', 'MAX_CONCURRENCY', 'REQUEST_TIMEOUT',
-  'RETRY_ATTEMPTS', 'CACHE_TTL', 'NODE_ENV',
+  'RETRY_ATTEMPTS', 'CACHE_TTL', 'NODE_ENV', 'LOG_PRETTY', 'MCP_AUTH_TOKEN',
 ];
 
 beforeEach(() => {
@@ -19,7 +19,17 @@ describe('server environment boundary', () => {
     expect(() => validateEnv()).not.toThrow();
     expect(getEnv()).toEqual({
       GOOGLE_API_KEY: 'test-only-key', LOG_LEVEL: 'info', MAX_CONCURRENCY: 3,
-      REQUEST_TIMEOUT: 30000, RETRY_ATTEMPTS: 3, CACHE_TTL: 3600, NODE_ENV: 'development',
+      REQUEST_TIMEOUT: 30000, RETRY_ATTEMPTS: 3, CACHE_TTL: 3600, NODE_ENV: 'production',
+    });
+  });
+
+  it('starts cleanly without GOOGLE_API_KEY for zero-config onboarding', async () => {
+    vi.stubEnv('GOOGLE_API_KEY', undefined);
+    const { getEnv, validateEnv } = await import('../env.js');
+    expect(() => validateEnv()).not.toThrow();
+    expect(getEnv()).toEqual({
+      LOG_LEVEL: 'info', MAX_CONCURRENCY: 3,
+      REQUEST_TIMEOUT: 30000, RETRY_ATTEMPTS: 3, CACHE_TTL: 3600, NODE_ENV: 'production',
     });
   });
 

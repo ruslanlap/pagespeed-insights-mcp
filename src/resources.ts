@@ -1,5 +1,5 @@
-import type { Resource, TextResourceContents } from "@modelcontextprotocol/sdk/types.js";
-import { getAllBaselines } from "./baselines.js";
+import type { Resource, ResourceTemplate, TextResourceContents } from "@modelcontextprotocol/sdk/types.js";
+import { getAllBaselines, getBaseline } from "./baselines.js";
 
 /** Built-in MCP Resources surface for PageSpeed Insights knowledge and state. */
 export const RESOURCES: Resource[] = [
@@ -13,6 +13,15 @@ export const RESOURCES: Resource[] = [
     uri: "pagespeed://baselines",
     name: "Local PageSpeed Stored Baselines",
     description: "Locally recorded performance baselines for regression comparisons and tracking improvements over time.",
+    mimeType: "application/json",
+  },
+];
+
+export const RESOURCE_TEMPLATES: ResourceTemplate[] = [
+  {
+    uriTemplate: "pagespeed://baseline/{strategy}/{encodedUrl}",
+    name: "Stored Baseline by Strategy & URL",
+    description: "Read a single recorded baseline snapshot by strategy (mobile|desktop) and URL-encoded page URL.",
     mimeType: "application/json",
   },
 ];
@@ -97,7 +106,42 @@ export function readResource(uri: string): { contents: TextResourceContents[] } 
         ],
       };
     }
-    default:
+    default: {
+      if (uri.startsWith("pagespeed://baseline/")) {
+        const rest = uri.slice("pagespeed://baseline/".length);
+        const slashIdx = rest.indexOf("/");
+        if (slashIdx <= 0 || slashIdx === rest.length - 1) {
+          throw new Error(
+            `Invalid baseline resource URI '${uri}'. Expected format: pagespeed://baseline/{strategy}/{encodedUrl}`
+          );
+        }
+        const strategy = rest.slice(0, slashIdx);
+        if (strategy !== "mobile" && strategy !== "desktop") {
+          throw new Error(
+            `Invalid strategy '${strategy}' in '${uri}'. Expected 'mobile' or 'desktop'.`
+          );
+        }
+        let targetUrl: string;
+        try {
+          targetUrl = decodeURIComponent(rest.slice(slashIdx + 1));
+        } catch {
+          throw new Error(`Invalid percent-encoded URL in '${uri}'.`);
+        }
+        const snap = getBaseline(targetUrl, strategy);
+        if (!snap) {
+          throw new Error(`No baseline recorded for '${targetUrl}' (${strategy}).`);
+        }
+        return {
+          contents: [
+            {
+              uri,
+              mimeType: "application/json",
+              text: JSON.stringify(snap, null, 2),
+            },
+          ],
+        };
+      }
       throw new Error(`Resource '${uri}' not found. Available resources: ${RESOURCES.map((r) => r.uri).join(", ")}`);
+    }
   }
 }

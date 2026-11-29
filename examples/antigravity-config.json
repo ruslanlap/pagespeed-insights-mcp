@@ -4,10 +4,6 @@
       "command": "npx",
       "args": [
         "-y",
-        "-p",
-        "pino-pretty",
-        "-p",
-        "pagespeed-insights-mcp",
         "pagespeed-insights-mcp"
       ],
       "env": {

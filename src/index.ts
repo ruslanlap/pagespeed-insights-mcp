@@ -2,12 +2,14 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
   ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "crypto";
@@ -22,29 +24,101 @@ import { PerformanceRecommendationsEngine } from "./recommendations.js";
 import { ResponseParser } from "./response-parser.js";
 import {
   AnalyzePageSpeedSchema,
-  PerformanceSummarySchema,
   CruxSummarySchema,
   OriginCruxSchema,
   CompareUrlsSchema,
-  BatchAnalyzeSchema,
   UrlSchema,
   AnalysisReportSchema,
   DiagnoseSchema,
   FieldDataSchema,
   CompareSchema,
   BatchAnalysisSchema,
+  EngineSchema,
+  ExtraHeadersSchema,
   type AnalyzePageSpeedInput,
 } from "./schemas.js";
-import type { PageSpeedInsightsResponse, CruxRecord, ComparisonResult } from "./types.js";
+import type {
+  PageSpeedInsightsResponse,
+  CruxRecord,
+  CruxHistoryRecord,
+  ComparisonResult,
+  PerformanceBudget,
+} from "./types.js";
 import { getBaseline, saveBaseline, compareBaselines } from "./baselines.js";
+import {
+  PerformanceBudgetSchema,
+  evaluateBudget,
+  formatBudgetReport,
+} from "./budgets.js";
 import { z } from "zod";
 import { V2_TOOLS } from "./tool-definitions.js";
 import { PROMPTS, getPrompt } from "./prompts.js";
-import { RESOURCES, readResource } from "./resources.js";
-import { renderScoreBar, getScoreRating, renderShieldBadge, evaluateMetric, renderCwvTable } from "./formatters.js";
+import { RESOURCES, RESOURCE_TEMPLATES, readResource } from "./resources.js";
+import {
+  renderScoreBar,
+  getScoreRating,
+  renderShieldBadge,
+  evaluateMetric,
+  renderCwvTable,
+  parseDataUriImage,
+  formatCruxHistogram,
+} from "./formatters.js";
 
 const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
 const CHARACTER_LIMIT = 25_000;
+
+interface CruxMetricTrend {
+  metric: string;
+  label: string;
+  firstValue: number | null;
+  latestValue: number | null;
+  delta: number | null;
+  direction: "improved" | "regressed" | "stable" | "unknown";
+  worstValue: number | null;
+  worstPeriodEnd: string | null;
+  points: number;
+}
+
+const CRUX_CWV_METRICS: Array<[string, string]> = [
+  ["largest_contentful_paint", "Largest Contentful Paint"],
+  ["interaction_to_next_paint", "Interaction to Next Paint"],
+  ["cumulative_layout_shift", "Cumulative Layout Shift"],
+  ["experimental_time_to_first_byte", "Time to First Byte"],
+  ["first_contentful_paint", "First Contentful Paint"],
+];
+
+function stripLargeBase64Fields(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    if (value.length > 512 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=]{512,}$/.test(value))) {
+      return "[omitted base64 image data due to size limit]";
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripLargeBase64Fields(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = stripLargeBase64Fields(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function compactLargeJsonResult(parsed: unknown, maxChars: number): unknown {
+  const stripped = stripLargeBase64Fields(parsed);
+  const serialized = JSON.stringify(stripped, null, 2);
+  if (serialized.length <= maxChars) {
+    return stripped;
+  }
+  return {
+    summary: "Response truncated because serialized JSON exceeded the 25,000-character limit.",
+    preview: serialized.slice(0, Math.max(500, maxChars - 300)),
+  };
+}
 
 export class PageSpeedInsightsServer {
   private server: Server;
@@ -53,10 +127,10 @@ export class PageSpeedInsightsServer {
   private logger = getLogger();
   private readonly disconnectController = new AbortController();
 
-  constructor() {
+  constructor(sharedClient?: PageSpeedClient) {
     // Validate environment first
     validateEnv();
-    
+
     this.server = new Server(
       {
         name: "pagespeed-insights-mcp",
@@ -71,7 +145,7 @@ export class PageSpeedInsightsServer {
       }
     );
 
-    this.client = new PageSpeedClient();
+    this.client = sharedClient ?? new PageSpeedClient();
     this.recommendationsEngine = new PerformanceRecommendationsEngine();
     this.setupTools();
     this.setupPrompts();
@@ -94,6 +168,10 @@ export class PageSpeedInsightsServer {
       return { resources: RESOURCES };
     });
 
+    this.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => {
+      return { resourceTemplates: RESOURCE_TEMPLATES };
+    });
+
     this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
       const { uri } = request.params;
       return readResource(uri);
@@ -111,10 +189,10 @@ export class PageSpeedInsightsServer {
       const { name, arguments: args } = request.params;
       const progressToken = (request.params._meta as any | undefined)?.progressToken;
 
-      // Long multirun calls (runs>1 → minutes) time out in most clients.
+      // Long multirun/batch calls can time out in MCP clients.
       // Clients reset their timeout on progress notifications, so when a token
-      // is present we beat every 10s regardless — a single PSI call blocks for
-      // tens of seconds and no in-loop callback can cover that gap.
+      // is present we beat every 10s regardless — and bind per-call progress
+      // safely via AsyncLocalStorage instead of global state.
       let keepalive: ReturnType<typeof setInterval> | undefined;
       let done = 0;
       const notify = async () => {
@@ -126,22 +204,32 @@ export class PageSpeedInsightsServer {
           });
         } catch { /* client gone; the main call will fail anyway */ }
       };
+      const progressCallback =
+        progressToken === undefined
+          ? undefined
+          : () => {
+              done++;
+              void notify();
+            };
+
       if (progressToken !== undefined) {
         keepalive = setInterval(() => void notify(), 10_000);
-        (globalThis as any).__psiProgress = () => { done++; void notify(); };
       }
 
       try {
         const signal = extra.signal
           ? AbortSignal.any([extra.signal, this.disconnectController.signal])
           : this.disconnectController.signal;
-        return await this.client.withSignal(signal, () => this.dispatchTool(name, args));
+        return await this.client.withSignal(
+          signal,
+          () => this.dispatchTool(name, args),
+          progressCallback
+        );
       } catch (error) {
         const detail = error instanceof Error ? error.message : "Invalid tool arguments.";
         return this.toolError(`${detail} Review the tool schema and correct the highlighted field.`);
       } finally {
         if (keepalive) clearInterval(keepalive);
-        delete (globalThis as any).__psiProgress;
       }
     });
   }
@@ -154,25 +242,36 @@ export class PageSpeedInsightsServer {
     switch (name) {
       case "pagespeed_analyze_page": {
         const { categories, ...analysisArgs } = inputArgs;
-        const input = AnalysisReportSchema.parse({ ...analysisArgs, category: categories ?? analysisArgs.category });
+        const input = AnalysisReportSchema.parse({
+          ...analysisArgs,
+          category: categories ?? analysisArgs.category,
+        });
         if (input.strategy === "both" && !["summary", "full"].includes(input.report)) {
           return this.handleBothStrategies(name, input, responseFormat);
         }
         const legacy = { ...input, category: input.category };
-        result = input.report === "summary" ? await this.handlePerformanceSummary(legacy)
-          : input.report === "full" ? await this.handleAnalyzePageSpeed(legacy)
-          : input.report === "recommendations" ? await this.handleGetRecommendations(legacy)
-          : input.report === "audit" ? await this.handleGetFullAudit({ ...legacy, categories: input.category })
-          : await this.handlePerformanceMap(legacy);
+        result =
+          input.report === "summary"
+            ? await this.handlePerformanceSummary(legacy)
+            : input.report === "full"
+              ? await this.handleAnalyzePageSpeed(legacy)
+              : input.report === "recommendations"
+                ? await this.handleGetRecommendations(legacy)
+                : input.report === "audit"
+                  ? await this.handleGetFullAudit({ ...legacy, categories: input.category })
+                  : await this.handlePerformanceMap(legacy);
         break;
       }
       case "pagespeed_diagnose_page": {
         const input = DiagnoseSchema.parse(inputArgs);
         if (input.strategy === "both") return this.handleBothStrategies(name, input, responseFormat);
         const handlers = {
-          visual: () => this.handleGetVisualAnalysis(input), elements: () => this.handleGetElementAnalysis(input),
-          network: () => this.handleGetNetworkAnalysis(input), javascript: () => this.handleGetJavaScriptAnalysis(input),
-          images: () => this.handleGetImageOptimizationDetails(input), "render-blocking": () => this.handleGetRenderBlockingDetails(input),
+          visual: () => this.handleGetVisualAnalysis(input),
+          elements: () => this.handleGetElementAnalysis(input),
+          network: () => this.handleGetNetworkAnalysis(input),
+          javascript: () => this.handleGetJavaScriptAnalysis(input),
+          images: () => this.handleGetImageOptimizationDetails(input),
+          "render-blocking": () => this.handleGetRenderBlockingDetails(input),
           "third-parties": () => this.handleGetThirdPartyImpact(input),
         };
         result = await handlers[input.focus]();
@@ -180,21 +279,51 @@ export class PageSpeedInsightsServer {
       }
       case "pagespeed_get_field_data": {
         const input = FieldDataSchema.parse(inputArgs);
-        result = input.scope === "origin"
-          ? await this.handleGetOriginCrux({ origin: input.url, formFactor: input.formFactor })
-          : await this.handleCruxSummary({ url: input.url, formFactor: input.formFactor });
+        result =
+          input.scope === "origin"
+            ? await this.handleGetOriginCrux({
+                origin: input.url,
+                formFactor: input.formFactor,
+                includeHistory: input.includeHistory,
+              })
+            : await this.handleCruxSummary({
+                url: input.url,
+                formFactor: input.formFactor,
+                includeHistory: input.includeHistory,
+              });
         break;
       }
       case "pagespeed_compare_pages": {
         const input = CompareSchema.parse(inputArgs);
-        result = input.mode === "pages"
-          ? await this.handleComparePages({ urlA: input.url, urlB: input.against, strategy: input.strategy, categories: input.categories })
-          : await this.handleCompareBaseline({ url: input.url, strategy: input.strategy, runs: input.runs, save_baseline: input.replaceBaseline });
+        result =
+          input.mode === "pages"
+            ? await this.handleComparePages({
+                urlA: input.url,
+                urlB: input.against,
+                strategy: input.strategy,
+                categories: input.categories,
+                runs: input.runs > 1 ? input.runs : undefined,
+                engine: input.engine,
+                extraHeaders: input.extraHeaders,
+                budget: input.budget,
+              })
+            : await this.handleCompareBaseline({
+                url: input.url,
+                strategy: input.strategy,
+                runs: input.runs,
+                save_baseline: input.replaceBaseline,
+                engine: input.engine,
+                extraHeaders: input.extraHeaders,
+                budget: input.budget,
+              });
         break;
       }
       case "pagespeed_analyze_batch": {
         const { categories, ...batchArgs } = inputArgs;
-        const input = BatchAnalysisSchema.parse({ ...batchArgs, category: categories ?? batchArgs.category });
+        const input = BatchAnalysisSchema.parse({
+          ...batchArgs,
+          category: categories ?? batchArgs.category,
+        });
         result = await this.handleBatchAnalyze({ ...input, category: input.category });
         break;
       }
@@ -202,39 +331,96 @@ export class PageSpeedInsightsServer {
         result = await this.handleClearCache();
         break;
       default:
-        return this.toolError(`Unknown tool '${name}'. Call tools/list and use one of the pagespeed_* v2 tool names.`);
+        return this.toolError(
+          `Unknown tool '${name}'. Call tools/list and use one of the pagespeed_* v2 tool names.`
+        );
     }
     return this.toV2Result(name, result, responseFormat);
   }
 
-  private async handleBothStrategies(name: string, input: Record<string, unknown>, responseFormat: unknown) {
-    const mobile = await this.dispatchTool(name, { ...input, strategy: "mobile" });
-    const desktop = await this.dispatchTool(name, { ...input, strategy: "desktop" });
-    return this.toV2Result(name, {
-      content: [{ type: "text", text: `## Mobile\n\n${mobile.content[0].text}\n\n## Desktop\n\n${desktop.content[0].text}` }],
-      structuredData: { mobile: mobile.structuredContent.result, desktop: desktop.structuredContent.result },
-      ...(mobile.isError || desktop.isError ? { isError: true } : {}),
-    }, responseFormat);
+  private async handleBothStrategies(
+    name: string,
+    input: Record<string, unknown>,
+    responseFormat: unknown
+  ) {
+    const [mobile, desktop] = await Promise.all([
+      this.dispatchTool(name, { ...input, strategy: "mobile" }),
+      this.dispatchTool(name, { ...input, strategy: "desktop" }),
+    ]);
+    const extraImages = [
+      ...((mobile.content ?? []).filter((item: { type: string }) => item.type === "image")),
+      ...((desktop.content ?? []).filter((item: { type: string }) => item.type === "image")),
+    ];
+    return this.toV2Result(
+      name,
+      {
+        content: [
+          {
+            type: "text",
+            text: `## Mobile\n\n${mobile.content[0].text}\n\n## Desktop\n\n${desktop.content[0].text}`,
+          },
+          ...extraImages,
+        ],
+        structuredData: {
+          mobile: mobile.structuredContent.result,
+          desktop: desktop.structuredContent.result,
+        },
+        ...(mobile.isError || desktop.isError ? { isError: true } : {}),
+      },
+      responseFormat
+    );
   }
 
   private toV2Result(tool: string, result: any, responseFormat: unknown): any {
     const rawText = result.content?.find((item: { type: string }) => item.type === "text")?.text ?? "";
+    const extraContent = (result.content ?? []).filter(
+      (item: { type: string }) => item.type !== "text"
+    );
     const truncated = rawText.length > CHARACTER_LIMIT;
     const text = truncated
       ? `${rawText.slice(0, CHARACTER_LIMIT)}\n\n[Truncated at ${CHARACTER_LIMIT} characters. Request a focused diagnostic or a summary report to reduce output.]`
       : rawText;
     let parsed: unknown = result.structuredData ?? text;
     if (result.structuredData === undefined) {
-      try { parsed = JSON.parse(text); } catch { /* Markdown is the canonical human-readable fallback. */ }
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        /* Markdown is the canonical human-readable fallback. */
+      }
     }
-    const structuredContent = {
+
+    let structuredContent: Record<string, unknown> = {
       tool,
       result: parsed,
-      ...(truncated ? { truncated: true, truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.` } : {}),
+      ...(truncated
+        ? {
+            truncated: true,
+            truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`,
+          }
+        : {}),
     };
+
+    if (responseFormat === "json") {
+      let jsonText = JSON.stringify(structuredContent, null, 2);
+      if (jsonText.length > CHARACTER_LIMIT && !truncated) {
+        structuredContent = {
+          tool,
+          result: compactLargeJsonResult(parsed, CHARACTER_LIMIT - 500),
+          truncated: true,
+          truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`,
+        };
+        jsonText = JSON.stringify(structuredContent, null, 2);
+      }
+      return {
+        ...result,
+        content: [{ type: "text", text: jsonText }],
+        structuredContent,
+      };
+    }
+
     return {
       ...result,
-      content: [{ type: "text", text: responseFormat === "json" ? JSON.stringify(structuredContent, null, 2) : text }],
+      content: [{ type: "text", text }, ...extraContent],
       structuredContent,
     };
   }
@@ -246,18 +432,25 @@ export class PageSpeedInsightsServer {
   private async handleAnalyzePageSpeed(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
-    
+
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
+      const budget = args?.budget as PerformanceBudget | undefined;
       logger.info({ url: input.url, strategy: input.strategy }, "Starting PageSpeed analysis");
-      
-      const result = await this.client.analyzePageSpeed(input, correlationId, (globalThis as any).__psiProgress as (() => void) | undefined);
-      
+
+      const result = await this.client.analyzePageSpeed(input, correlationId);
+      let report = this.formatAnalysisReport(result, input);
+      const budgetEval = budget ? evaluateBudget(result, budget) : undefined;
+      if (budgetEval) {
+        report += `\n${formatBudgetReport(budgetEval)}\n`;
+      }
+
       return {
+        ...(budgetEval ? { structuredData: { report, budgetEvaluation: budgetEval } } : {}),
         content: [
           {
             type: "text",
-            text: this.formatAnalysisReport(result, input),
+            text: report,
           },
         ],
       };
@@ -279,20 +472,24 @@ export class PageSpeedInsightsServer {
   private async handlePerformanceSummary(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "performance-summary");
-    
+
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
+      const budget = args?.budget as PerformanceBudget | undefined;
       logger.info({ url: input.url }, "Getting performance summary");
-      
+
       const category = [...new Set(["performance", ...input.category])] as AnalyzePageSpeedInput["category"];
       const fullInput: AnalyzePageSpeedInput = {
         ...input,
         category,
       };
-      
+
       const result = await this.client.analyzePageSpeed(fullInput, correlationId);
       const summary = this.createPerformanceSummary(result, input);
-      
+      if (budget) {
+        summary.budgetEvaluation = evaluateBudget(result, budget);
+      }
+
       return {
         content: [
           {
@@ -448,12 +645,22 @@ export class PageSpeedInsightsServer {
         strategy: z.enum(["mobile", "desktop"]).default("mobile"),
         runs: z.number().int().min(2).max(5).default(3),
         save_baseline: z.boolean().default(false),
+        engine: EngineSchema,
+        extraHeaders: ExtraHeadersSchema,
+        budget: PerformanceBudgetSchema.optional(),
       }).parse(args);
 
       const result = await this.client.analyzePageSpeed(
-        { url: input.url, strategy: input.strategy, category: ["performance"], locale: "en", runs: input.runs },
-        correlationId,
-        (globalThis as any).__psiProgress as (() => void) | undefined
+        {
+          url: input.url,
+          strategy: input.strategy,
+          category: ["performance"],
+          locale: "en",
+          runs: input.runs,
+          ...(input.engine ? { engine: input.engine } : {}),
+          ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+        },
+        correlationId
       );
       const mr = (result as any).multirun as
         | { stats: any; scores: Record<string, any>; metrics: Record<string, any> }
@@ -495,6 +702,10 @@ export class PageSpeedInsightsServer {
         text += `\n> Savings and ranges do not add up; use the order, not the sum. Quote guaranteed, not median.\n`;
       }
 
+      if (input.budget) {
+        text += `\n${formatBudgetReport(evaluateBudget(result, input.budget))}\n`;
+      }
+
       logger.info({ url: input.url }, "compare_baseline done");
       return { content: [{ type: "text", text }] };
     } catch (error) {
@@ -507,21 +718,194 @@ export class PageSpeedInsightsServer {
     }
   }
 
+  private computeCruxHistoryTrends(historyData?: CruxHistoryRecord): CruxMetricTrend[] {
+    const record = historyData?.record;
+    if (!record?.metrics) return [];
+
+    const periods = record.collectionPeriods ?? [];
+    const formatDate = (d?: { year: number; month: number; day: number }) =>
+      d ? `${d.year}-${String(d.month).padStart(2, "0")}-${String(d.day).padStart(2, "0")}` : null;
+
+    const trends: CruxMetricTrend[] = [];
+    for (const [key, label] of CRUX_CWV_METRICS) {
+      const metric = record.metrics[key];
+      const series = metric?.percentilesTimeseries?.p75s;
+      if (!Array.isArray(series)) continue;
+
+      const numericPoints: Array<{ val: number; idx: number }> = [];
+      series.forEach((raw, idx) => {
+        if (raw === null || raw === undefined || raw === "") return;
+        const val = Number(raw);
+        if (Number.isFinite(val)) numericPoints.push({ val, idx });
+      });
+
+      if (numericPoints.length === 0) continue;
+
+      const first = numericPoints[0].val;
+      const latest = numericPoints[numericPoints.length - 1].val;
+      const delta = Number((latest - first).toFixed(key === "cumulative_layout_shift" ? 3 : 0));
+
+      let worst = numericPoints[0];
+      for (const p of numericPoints) {
+        if (p.val > worst.val) worst = p;
+      }
+
+      const tolerance = key === "cumulative_layout_shift" ? 0.01 : Math.max(20, first * 0.05);
+      let direction: CruxMetricTrend["direction"] = "stable";
+      if (delta <= -tolerance) direction = "improved";
+      else if (delta >= tolerance) direction = "regressed";
+
+      trends.push({
+        metric: key,
+        label,
+        firstValue: first,
+        latestValue: latest,
+        delta,
+        direction,
+        worstValue: worst.val,
+        worstPeriodEnd: formatDate(periods[worst.idx]?.lastDate),
+        points: numericPoints.length,
+      });
+    }
+
+    return trends;
+  }
+
+  private formatCruxMetricsSection(
+    cruxData: CruxRecord,
+    heading: string,
+    targetLabel: string,
+    targetValue: string,
+    emptyMessage: string,
+    historyData?: CruxHistoryRecord
+  ): { text: string; trends: CruxMetricTrend[] } {
+    if (!cruxData.record) {
+      let text = `# ${heading}\n\n**${targetLabel}:** ${targetValue}\n**Status:** No field data available (insufficient traffic)\n\n${emptyMessage}`;
+      const trends = this.computeCruxHistoryTrends(historyData);
+      if (trends.length > 0) {
+        text += `\n\n${this.formatCruxTrendsTable(trends)}`;
+      }
+      return { text, trends };
+    }
+
+    const { record } = cruxData;
+    let summary = `# ${heading}\n\n`;
+    summary += `**${targetLabel}:** ${targetValue}\n`;
+    summary += `**Form Factor:** ${record.key.formFactor}\n`;
+    if (record.collectionPeriod?.firstDate && record.collectionPeriod?.lastDate) {
+      const f = record.collectionPeriod.firstDate;
+      const l = record.collectionPeriod.lastDate;
+      const fmt = (d: { year: number; month: number; day: number }) =>
+        `${d.year}-${String(d.month).padStart(2, "0")}-${String(d.day).padStart(2, "0")}`;
+      summary += `**Collection Period:** ${fmt(f)} → ${fmt(l)}\n`;
+    }
+    summary += `\n`;
+
+    summary += `## Core Web Vitals (Real User Data)\n`;
+    for (const [key, title] of CRUX_CWV_METRICS) {
+      const metric = record.metrics?.[key];
+      if (!metric) continue;
+      const unit = key === "cumulative_layout_shift" ? "" : "ms";
+      const p75 = metric.percentiles.p75;
+      const evaluation = evaluateMetric(key, p75);
+      const hist = formatCruxHistogram(metric.histogram);
+      summary += `- **${title}**: ${p75}${unit} (p75) ${evaluation.badge}${hist ? ` ${hist}` : ""}\n`;
+    }
+
+    // Optional CrUX LCP resource subparts / navigation types when returned
+    const lcpTtfb = record.metrics?.largest_contentful_paint_image_time_to_first_byte;
+    const lcpLoadDelay = record.metrics?.largest_contentful_paint_image_resource_load_delay;
+    const lcpLoadDur = record.metrics?.largest_contentful_paint_image_resource_load_duration;
+    const lcpRenderDelay = record.metrics?.largest_contentful_paint_image_element_render_delay;
+    if (lcpTtfb || lcpLoadDelay || lcpLoadDur || lcpRenderDelay) {
+      summary += `\n## LCP Field Image Subparts (p75)\n`;
+      if (lcpTtfb) summary += `- **Time to First Byte:** ${lcpTtfb.percentiles.p75}ms\n`;
+      if (lcpLoadDelay) summary += `- **Resource Load Delay:** ${lcpLoadDelay.percentiles.p75}ms\n`;
+      if (lcpLoadDur) summary += `- **Resource Load Duration:** ${lcpLoadDur.percentiles.p75}ms\n`;
+      if (lcpRenderDelay) summary += `- **Element Render Delay:** ${lcpRenderDelay.percentiles.p75}ms\n`;
+    }
+
+    const navTypes = record.metrics?.navigation_types as unknown as
+      | { fractions?: Record<string, number> }
+      | undefined;
+    if (navTypes?.fractions && Object.keys(navTypes.fractions).length > 0) {
+      summary += `\n## Navigation Types\n`;
+      for (const [navType, fraction] of Object.entries(navTypes.fractions)) {
+        if (typeof fraction === "number") {
+          summary += `- **${navType}:** ${(fraction * 100).toFixed(1)}%\n`;
+        }
+      }
+    }
+
+    const trends = this.computeCruxHistoryTrends(historyData);
+    if (trends.length > 0) {
+      summary += `\n${this.formatCruxTrendsTable(trends)}`;
+    }
+
+    return { text: summary, trends };
+  }
+
+  private formatCruxTrendsTable(trends: CruxMetricTrend[]): string {
+    let out = `## Historical Trends (CrUX History)\n\n`;
+    out += `| Metric | Start p75 | Latest p75 | Delta | Trend | Worst Peak |\n`;
+    out += `| :--- | :---: | :---: | :---: | :---: | :--- |\n`;
+    for (const t of trends) {
+      const unit = t.metric === "cumulative_layout_shift" ? "" : "ms";
+      const icon =
+        t.direction === "improved"
+          ? "📈 Improved"
+          : t.direction === "regressed"
+            ? "📉 Regressed"
+            : t.direction === "stable"
+              ? "➡️ Stable"
+              : "⚪ Unknown";
+      const sign = t.delta !== null && t.delta > 0 ? "+" : "";
+      const worstStr =
+        t.worstValue !== null
+          ? `${t.worstValue}${unit}${t.worstPeriodEnd ? ` (${t.worstPeriodEnd})` : ""}`
+          : "N/A";
+      out += `| **${t.label}** | ${t.firstValue}${unit} | ${t.latestValue}${unit} | ${sign}${t.delta}${unit} | ${icon} | ${worstStr} |\n`;
+    }
+    return out;
+  }
+
   private async handleGetOriginCrux(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "origin-crux");
 
     try {
-      const input = OriginCruxSchema.parse(args);
-      logger.info({ origin: input.origin }, "Fetching origin CrUX data");
+      const input = OriginCruxSchema.extend({
+        includeHistory: z.boolean().optional().default(false),
+      }).parse(args);
+      logger.info({ origin: input.origin, includeHistory: input.includeHistory }, "Fetching origin CrUX data");
 
-      const cruxData = await this.client.getOriginCruxData(input, correlationId);
-      const summary = this.formatOriginCruxSummary(cruxData, input.origin);
+      const [cruxData, historyData] = await Promise.all([
+        this.client.getOriginCruxData(input, correlationId),
+        input.includeHistory
+          ? this.client.getCruxHistoryData(
+              { scope: "origin", url: input.origin, formFactor: input.formFactor },
+              correlationId
+            )
+          : Promise.resolve(undefined),
+      ]);
+
+      const { text, trends } = this.formatCruxMetricsSection(
+        cruxData,
+        "CrUX Origin Field Data",
+        "Origin",
+        input.origin,
+        "This origin doesn't have enough real-world usage data in Chrome UX Report.",
+        historyData
+      );
+
       return {
+        ...(input.includeHistory
+          ? { structuredData: { current: cruxData, history: historyData, trends } }
+          : {}),
         content: [
           {
             type: "text",
-            text: summary,
+            text,
           },
         ],
       };
@@ -540,51 +924,43 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private formatOriginCruxSummary(cruxData: CruxRecord, origin: string): string {
-    if (!cruxData.record) {
-      return `# CrUX Origin Field Data\n\n**Origin:** ${origin}\n**Status:** No field data available (insufficient traffic)\n\nThis origin doesn't have enough real-world usage data in Chrome UX Report.`;
-    }
-
-    const { record } = cruxData;
-    let summary = `# CrUX Origin Field Data\n\n`;
-    summary += `**Origin:** ${origin}\n`;
-    summary += `**Form Factor:** ${record.key.formFactor}\n\n`;
-
-    const cwvMetrics = {
-      "largest_contentful_paint": "Largest Contentful Paint",
-      "interaction_to_next_paint": "Interaction to Next Paint",
-      "cumulative_layout_shift": "Cumulative Layout Shift",
-      "experimental_time_to_first_byte": "Time to First Byte",
-      "first_contentful_paint": "First Contentful Paint",
-    };
-
-    summary += `## Core Web Vitals (Real User Data)\n`;
-    Object.entries(cwvMetrics).forEach(([key, title]) => {
-      const metric = record.metrics?.[key];
-      if (metric) {
-        summary += `- **${title}**: ${metric.percentiles.p75}${key === "cumulative_layout_shift" ? "" : "ms"} (p75)\n`;
-      }
-    });
-
-    return summary;
-  }
-
   private async handleCruxSummary(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "crux-summary");
-    
+
     try {
-      const input = CruxSummarySchema.parse(args);
-      logger.info({ url: input.url }, "Getting CrUX summary");
-      
-      const cruxData = await this.client.getCruxData(input, correlationId);
-      const summary = this.formatCruxSummary(cruxData, input.url);
-      
+      const input = CruxSummarySchema.extend({
+        includeHistory: z.boolean().optional().default(false),
+      }).parse(args);
+      logger.info({ url: input.url, includeHistory: input.includeHistory }, "Getting CrUX summary");
+
+      const [cruxData, historyData] = await Promise.all([
+        this.client.getCruxData(input, correlationId),
+        input.includeHistory
+          ? this.client.getCruxHistoryData(
+              { scope: "page", url: input.url, formFactor: input.formFactor },
+              correlationId
+            )
+          : Promise.resolve(undefined),
+      ]);
+
+      const { text, trends } = this.formatCruxMetricsSection(
+        cruxData,
+        "CrUX Field Data Summary",
+        "URL",
+        input.url,
+        "This URL doesn't have enough real-world usage data in Chrome UX Report.",
+        historyData
+      );
+
       return {
+        ...(input.includeHistory
+          ? { structuredData: { current: cruxData, history: historyData, trends } }
+          : {}),
         content: [
           {
             type: "text",
-            text: summary,
+            text,
           },
         ],
       };
@@ -606,30 +982,53 @@ export class PageSpeedInsightsServer {
   private async handleComparePages(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "compare-pages");
-    
+
     try {
-      const input = CompareUrlsSchema.extend({ runs: z.number().int().min(1).max(5).optional() }).parse(args);
+      const input = CompareUrlsSchema.extend({
+        runs: z.number().int().min(1).max(5).optional(),
+        engine: EngineSchema,
+        extraHeaders: ExtraHeadersSchema,
+        budget: PerformanceBudgetSchema.optional(),
+      }).parse(args);
       logger.info({ urlA: input.urlA, urlB: input.urlB }, "Comparing pages");
-      
+
       const [resultA, resultB] = await Promise.all([
-        this.client.analyzePageSpeed({
-          url: input.urlA,
-          strategy: input.strategy,
-          category: input.categories,
-          locale: "en",
-          runs: input.runs,
-        }, correlationId),
-        this.client.analyzePageSpeed({
-          url: input.urlB, 
-          strategy: input.strategy,
-          category: input.categories,
-          locale: "en",
-          runs: input.runs,
-        }, correlationId),
+        this.client.analyzePageSpeed(
+          {
+            url: input.urlA,
+            strategy: input.strategy,
+            category: input.categories,
+            locale: "en",
+            runs: input.runs,
+            ...(input.engine ? { engine: input.engine } : {}),
+            ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+          },
+          correlationId
+        ),
+        this.client.analyzePageSpeed(
+          {
+            url: input.urlB,
+            strategy: input.strategy,
+            category: input.categories,
+            locale: "en",
+            runs: input.runs,
+            ...(input.engine ? { engine: input.engine } : {}),
+            ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+          },
+          correlationId
+        ),
       ]);
-      
-      const comparison = this.createComparison(resultA, resultB, input);
-      
+
+      const comparison: Record<string, unknown> = {
+        ...this.createComparison(resultA, resultB, input),
+      };
+      if (input.budget) {
+        comparison.budgetEvaluation = {
+          urlA: evaluateBudget(resultA, input.budget),
+          urlB: evaluateBudget(resultB, input.budget),
+        };
+      }
+
       return {
         content: [
           {
@@ -656,50 +1055,66 @@ export class PageSpeedInsightsServer {
   private async handleBatchAnalyze(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "batch-analyze");
-    
+
     try {
       const input = BatchAnalysisSchema.parse(args);
-      logger.info({ urlCount: input.urls.length }, "Starting batch analysis");
-      
-      const results: Array<{ url: string; result?: any; error?: string }> = [];
-      
-      for (let i = 0; i < input.urls.length; i++) {
-        const url = input.urls[i];
-        try {
-          logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
-          
-          const result = await this.client.analyzePageSpeed({
-            url,
-            strategy: input.strategy,
-            category: input.category,
-            locale: input.locale,
-          }, correlationId);
-          
-          results.push({
-            url,
-            result: input.report === "full"
-              ? this.formatAnalysisReport(result, { url, strategy: input.strategy, category: input.category, locale: input.locale })
-              : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
-          });
-        } catch (error) {
-          const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-          logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
-          results.push({ url, error: urlErrorMessage });
-        }
-      }
-      
+      logger.info({ urlCount: input.urls.length }, "Starting parallel batch analysis");
+
+      const results = await Promise.all(
+        input.urls.map(async (url, i): Promise<{ url: string; result?: any; error?: string }> => {
+          try {
+            logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
+
+            const result = await this.client.analyzePageSpeed(
+              {
+                url,
+                strategy: input.strategy,
+                category: input.category,
+                locale: input.locale,
+                ...(input.engine ? { engine: input.engine } : {}),
+                ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+              },
+              correlationId
+            );
+
+            this.client.notifyProgress();
+            return {
+              url,
+              result:
+                input.report === "full"
+                  ? this.formatAnalysisReport(result, {
+                      url,
+                      strategy: input.strategy,
+                      category: input.category,
+                      locale: input.locale,
+                    })
+                  : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
+            };
+          } catch (error) {
+            const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+            logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
+            this.client.notifyProgress();
+            return { url, error: urlErrorMessage };
+          }
+        })
+      );
+
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({
-              summary: {
-                total: input.urls.length,
-                successful: results.filter(r => r.result).length,
-                failed: results.filter(r => r.error).length,
+            text: JSON.stringify(
+              {
+                summary: {
+                  total: input.urls.length,
+                  successful: results.filter((r) => r.result).length,
+                  failed: results.filter((r) => r.error).length,
+                },
+                results,
               },
-              results,
-            }, null, 2),
+              null,
+              2
+            ),
           },
         ],
       };
@@ -720,13 +1135,13 @@ export class PageSpeedInsightsServer {
 
   private async handleClearCache(): Promise<any> {
     const logger = this.logger;
-    
+
     try {
       const sizeBefore = cache.size();
       cache.clear();
-      
+
       logger.info({ clearedEntries: sizeBefore }, "Cache cleared successfully");
-      
+
       return {
         content: [
           {
@@ -738,7 +1153,7 @@ export class PageSpeedInsightsServer {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
       logger.error({ error: errorMessage }, "Failed to clear cache");
-      
+
       return {
         content: [
           {
@@ -754,21 +1169,28 @@ export class PageSpeedInsightsServer {
   private async handleGetRecommendations(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-recommendations");
-    
+
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
+      const workspaceDir = typeof args?.workspaceDir === "string" ? args.workspaceDir : undefined;
+      const budget = args?.budget as PerformanceBudget | undefined;
       logger.info({ url: input.url, strategy: input.strategy }, "Generating performance recommendations");
-      
+
       const result = await this.client.analyzePageSpeed(input, correlationId);
-      const recommendations = this.recommendationsEngine.generateRecommendations(result);
-      const formattedReport = this.recommendationsEngine.formatRecommendations(recommendations);
-      
+      const recommendations = this.recommendationsEngine.generateRecommendations(result, {
+        workspaceDir,
+      });
+      let formattedReport = this.recommendationsEngine.formatRecommendations(recommendations);
+      if (budget) {
+        formattedReport += `\n${formatBudgetReport(evaluateBudget(result, budget))}\n`;
+      }
+
       return {
         content: [
           {
             type: "text",
             text: formattedReport,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -848,17 +1270,17 @@ export class PageSpeedInsightsServer {
     }
 
     report += `## Core Web Vitals\n`;
-    const cwvMetrics = ["largest-contentful-paint", "first-input-delay", "cumulative-layout-shift"];
-    cwvMetrics.forEach(metric => {
+    const cwvMetrics = ["largest-contentful-paint", "total-blocking-time", "cumulative-layout-shift"];
+    cwvMetrics.forEach((metric) => {
       const audit = audits?.[metric];
       if (audit) {
-        report += `- **${audit.title}**: ${audit.displayValue} ${audit.score === 1 ? "✅" : (audit.score !== null && audit.score >= 0.9) ? "⚠️" : "❌"}\n`;
+        report += `- **${audit.title}**: ${audit.displayValue} ${audit.score === 1 ? "✅" : audit.score !== null && audit.score >= 0.9 ? "⚠️" : "❌"}\n`;
       }
     });
 
     report += `\n## Key Metrics\n`;
-    const keyMetrics = ["first-contentful-paint", "speed-index", "total-blocking-time"];
-    keyMetrics.forEach(metric => {
+    const keyMetrics = ["first-contentful-paint", "speed-index"];
+    keyMetrics.forEach((metric) => {
       const audit = audits?.[metric];
       if (audit) {
         report += `- **${audit.title}**: ${audit.displayValue}\n`;
@@ -873,7 +1295,7 @@ export class PageSpeedInsightsServer {
       { name: "Cumulative Layout Shift", id: "cumulative-layout-shift", target: "≤ 0.1" },
       { name: "Speed Index", id: "speed-index", target: "≤ 3.4 s" },
     ];
-    metricConfigs.forEach(m => {
+    metricConfigs.forEach((m) => {
       const audit = audits?.[m.id];
       if (audit && audit.displayValue) {
         cwvTableMetrics.push({
@@ -891,12 +1313,12 @@ export class PageSpeedInsightsServer {
 
     if (performance?.auditRefs) {
       const opportunities = performance.auditRefs
-        .filter(ref => audits?.[ref.id]?.details?.type === "opportunity")
+        .filter((ref) => audits?.[ref.id]?.details?.type === "opportunity")
         .slice(0, 5);
-      
+
       if (opportunities.length > 0) {
         report += `\n## Top Opportunities\n`;
-        opportunities.forEach(ref => {
+        opportunities.forEach((ref) => {
           const audit = audits?.[ref.id];
           if (audit) {
             report += `- **${audit.title}**: ${audit.displayValue || "See details"}\n`;
@@ -925,75 +1347,53 @@ export class PageSpeedInsightsServer {
           cumulativeLayoutShift: audits?.["cumulative-layout-shift"]?.displayValue,
           speedIndex: audits?.["speed-index"]?.displayValue,
           totalBlockingTime: audits?.["total-blocking-time"]?.displayValue,
-          firstInputDelay: audits?.["max-potential-fid"]?.displayValue,
         },
       },
-      opportunities: performance?.auditRefs
-        ?.filter(ref => audits?.[ref.id]?.details?.type === "opportunity")
-        ?.map(ref => ({
-          id: ref.id,
-          title: audits?.[ref.id]?.title,
-          description: audits?.[ref.id]?.description,
-          score: audits?.[ref.id]?.score,
-          displayValue: audits?.[ref.id]?.displayValue,
-        }))
-        ?.slice(0, 5) || [],
+      opportunities:
+        performance?.auditRefs
+          ?.filter((ref) => audits?.[ref.id]?.details?.type === "opportunity")
+          ?.map((ref) => ({
+            id: ref.id,
+            title: audits?.[ref.id]?.title,
+            description: audits?.[ref.id]?.description,
+            score: audits?.[ref.id]?.score,
+            displayValue: audits?.[ref.id]?.displayValue,
+          }))
+          ?.slice(0, 5) || [],
       ...(data.desktopResult?.lighthouseResult?.categories?.performance?.score != null
         ? { desktop: this.createPerformanceSummary(data.desktopResult, { url: input.url, strategy: "desktop" }) }
         : {}),
     };
   }
 
-  private formatCruxSummary(cruxData: CruxRecord, url: string): string {
-    if (!cruxData.record) {
-      return `# CrUX Field Data\n\n**URL:** ${url}\n**Status:** No field data available (insufficient traffic)\n\nThis URL doesn't have enough real-world usage data in Chrome UX Report.`;
-    }
-
-    const { record } = cruxData;
-    let summary = `# CrUX Field Data Summary\n\n`;
-    summary += `**URL:** ${url}\n`;
-    summary += `**Form Factor:** ${record.key.formFactor}\n\n`;
-
-    const cwvMetrics = {
-        "largest_contentful_paint": "Largest Contentful Paint",
-        "interaction_to_next_paint": "Interaction to Next Paint",
-        "cumulative_layout_shift": "Cumulative Layout Shift",
-        "experimental_time_to_first_byte": "Time to First Byte",
-        "first_contentful_paint": "First Contentful Paint",
-    };
-
-    summary += `## Core Web Vitals (Real User Data)\n`;
-    Object.entries(cwvMetrics).forEach(([key, title]) => {
-      const metric = record.metrics?.[key];
-      if (metric) {
-        const evaluation = evaluateMetric(key, metric.percentiles.p75);
-        summary += `- **${title}**: ${metric.percentiles.p75}${key === "cumulative_layout_shift" ? "" : "ms"} (p75) ${evaluation.badge}\n`;
-      }
-    });
-
-    return summary;
-  }
-
-  private createComparison(resultA: PageSpeedInsightsResponse, resultB: PageSpeedInsightsResponse, input: { urlA: string; urlB: string; strategy: string; categories?: string[] }): ComparisonResult {
+  private createComparison(
+    resultA: PageSpeedInsightsResponse,
+    resultB: PageSpeedInsightsResponse,
+    input: { urlA: string; urlB: string; strategy: string; categories?: string[] }
+  ): ComparisonResult {
     const scoreA = resultA.lighthouseResult?.categories?.performance?.score || 0;
     const scoreB = resultB.lighthouseResult?.categories?.performance?.score || 0;
-    
+
     const auditsA = resultA.lighthouseResult?.audits || {};
     const auditsB = resultB.lighthouseResult?.audits || {};
-    
+
     const keyMetrics = ["largest-contentful-paint", "total-blocking-time", "cumulative-layout-shift"];
     const metrics: any = {};
-    
-    keyMetrics.forEach(metric => {
+
+    keyMetrics.forEach((metric) => {
       const auditA = auditsA[metric];
       const auditB = auditsB[metric];
-      
+
       if (auditA && auditB) {
         metrics[metric] = {
           urlA: auditA.displayValue,
           urlB: auditB.displayValue,
-          better: (auditA.score !== null && auditB.score !== null && auditA.score > auditB.score) ? 'A' : 
-                  (auditA.score !== null && auditB.score !== null && auditA.score < auditB.score) ? 'B' : 'tie',
+          better:
+            auditA.score !== null && auditB.score !== null && auditA.score > auditB.score
+              ? "A"
+              : auditA.score !== null && auditB.score !== null && auditA.score < auditB.score
+                ? "B"
+                : "tie",
         };
       }
     });
@@ -1013,32 +1413,48 @@ export class PageSpeedInsightsServer {
     };
   }
 
+  private buildDiagnoseClientInput(args: any) {
+    return {
+      url: args.url,
+      strategy: (args.strategy || "mobile") as "mobile" | "desktop",
+      category: ["performance"] as AnalyzePageSpeedInput["category"],
+      locale: "en",
+      allowSupersetCache: true,
+      ...(args.engine ? { engine: args.engine } : {}),
+      ...(args.extraHeaders ? { extraHeaders: args.extraHeaders } : {}),
+    };
+  }
+
   private async handleGetVisualAnalysis(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-visual-analysis");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting visual analysis");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting visual analysis");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
       const visualData = ResponseParser.extractVisualData(result);
-      
+      const elementData = ResponseParser.extractElementData(result);
+
       let report = `# Visual Analysis\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
+      const imageBlocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
+
       if (visualData.finalScreenshot) {
         report += `## Final Screenshot\n`;
         report += `- Resolution: ${visualData.finalScreenshot.width}x${visualData.finalScreenshot.height}\n`;
-        report += `- [Base64 data available in JSON]\n\n`;
+        const parsed = parseDataUriImage(visualData.finalScreenshot.data);
+        if (parsed) {
+          report += `- Attached as native MCP image content\n\n`;
+          imageBlocks.push({ type: "image", data: parsed.data, mimeType: parsed.mimeType });
+        } else {
+          report += `- [Image metadata captured]\n\n`;
+        }
       }
-      
+
       if (visualData.filmstrip.length > 0) {
         report += `## Loading Filmstrip\n`;
         report += `Found ${visualData.filmstrip.length} frames showing page load progression:\n`;
@@ -1046,21 +1462,50 @@ export class PageSpeedInsightsServer {
           report += `- Frame ${index + 1}: ${frame.timing}ms\n`;
         });
         report += `\n`;
+
+        // Attach up to 3 evenly spaced filmstrip frames when valid base64 data URIs exist
+        const sampleIndices = [
+          0,
+          Math.floor((visualData.filmstrip.length - 1) / 2),
+          visualData.filmstrip.length - 1,
+        ];
+        const uniqueIndices = Array.from(new Set(sampleIndices));
+        for (const idx of uniqueIndices) {
+          const parsedFrame = parseDataUriImage(visualData.filmstrip[idx]?.data);
+          if (parsedFrame) {
+            imageBlocks.push({ type: "image", data: parsedFrame.data, mimeType: parsedFrame.mimeType });
+          }
+        }
       }
-      
+
       if (visualData.fullPageScreenshot) {
         report += `## Full Page Screenshot\n`;
         report += `- Full page dimensions: ${visualData.fullPageScreenshot.screenshot.width}x${visualData.fullPageScreenshot.screenshot.height}\n`;
-        report += `- Contains ${Object.keys(visualData.fullPageScreenshot.nodes || {}).length} mapped DOM nodes\n`;
+        report += `- Contains ${Object.keys(visualData.fullPageScreenshot.nodes || {}).length} mapped DOM nodes\n\n`;
       }
-      
+
+      if (elementData.lcpElement?.boundingRect || elementData.clsElements.length > 0) {
+        report += `## Key Visual Element Regions\n`;
+        if (elementData.lcpElement?.boundingRect) {
+          const r = elementData.lcpElement.boundingRect;
+          report += `- **LCP Element** (\`${elementData.lcpElement.selector}\`): x=${r.left}px, y=${r.top}px, size=${r.width}x${r.height}px\n`;
+        }
+        elementData.clsElements.slice(0, 5).forEach((item, idx) => {
+          const r = item.node.boundingRect;
+          const coords = r ? ` at x=${r.left}px, y=${r.top}px (${r.width}x${r.height}px)` : "";
+          report += `- **CLS Shift ${idx + 1}** (score ${item.score.toFixed(3)}): \`${item.node.selector}\`${coords}\n`;
+        });
+        report += `\n`;
+      }
+
       return {
         structuredData: visualData,
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
+          ...imageBlocks,
         ],
       };
     } catch (error) {
@@ -1081,24 +1526,20 @@ export class PageSpeedInsightsServer {
   private async handleGetElementAnalysis(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-element-analysis");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting element analysis");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting element analysis");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
+
       const elementData = ResponseParser.extractElementData(result);
       const lcpBreakdown = ResponseParser.extractLcpBreakdown(result);
-      
+
       let report = `# Element-Level Performance Analysis\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
       if (elementData.lcpElement) {
         report += `## Largest Contentful Paint (LCP) Element\n`;
         report += `- **Selector:** \`${elementData.lcpElement.selector}\`\n`;
@@ -1110,7 +1551,7 @@ export class PageSpeedInsightsServer {
         }
         report += `\n`;
       }
-      
+
       if (lcpBreakdown.length > 0) {
         report += `## LCP Breakdown\n`;
         for (const { label, duration } of lcpBreakdown) {
@@ -1128,20 +1569,20 @@ export class PageSpeedInsightsServer {
           report += `- **HTML:** \`${item.node.snippet}\`\n\n`;
         });
       }
-      
+
       if (elementData.lazyLoadedLcp) {
         report += `## ⚠️ LCP Element is Lazy-Loaded\n`;
         report += `The LCP element is using lazy loading, which can hurt performance:\n`;
         report += `- **Selector:** \`${elementData.lazyLoadedLcp.selector}\`\n`;
         report += `- **Recommendation:** Remove lazy loading from above-the-fold images\n`;
       }
-      
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1162,23 +1603,18 @@ export class PageSpeedInsightsServer {
   private async handleGetNetworkAnalysis(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-network-analysis");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting network analysis");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting network analysis");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
       const networkData = ResponseParser.extractNetworkData(result);
-      
+
       let report = `# Network Waterfall Analysis\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
       report += `## Summary\n`;
       report += `- **Total Requests:** ${networkData.requestCount}\n`;
       report += `- **Total Transfer Size:** ${(networkData.totalByteWeight / 1024 / 1024).toFixed(2)} MB\n`;
@@ -1189,22 +1625,22 @@ export class PageSpeedInsightsServer {
         report += `- **Server Latency:** ${networkData.serverLatency}ms\n`;
       }
       report += `\n`;
-      
+
       if (networkData.resourceSummary.length > 0) {
         report += `## Resource Breakdown\n`;
-        networkData.resourceSummary.forEach(summary => {
+        networkData.resourceSummary.forEach((summary) => {
           const sizeMB = (summary.size / 1024 / 1024).toFixed(2);
           report += `- **${summary.resourceType}:** ${summary.count} requests, ${sizeMB} MB\n`;
         });
         report += `\n`;
       }
-      
+
       if (networkData.requests.length > 0) {
         report += `## Top 10 Largest Resources\n`;
         const sortedRequests = [...networkData.requests]
           .sort((a, b) => b.transferSize - a.transferSize)
           .slice(0, 10);
-          
+
         sortedRequests.forEach((req, index) => {
           const sizeKB = (req.transferSize / 1024).toFixed(1);
           const duration = req.endTime - req.startTime;
@@ -1214,13 +1650,13 @@ export class PageSpeedInsightsServer {
           report += `   - Priority: ${req.priority || 'Medium'}\n\n`;
         });
       }
-      
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1241,32 +1677,27 @@ export class PageSpeedInsightsServer {
   private async handleGetJavaScriptAnalysis(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-javascript-analysis");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting JavaScript analysis");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting JavaScript analysis");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
       const jsData = ResponseParser.extractJavaScriptData(result);
-      
+
       let report = `# JavaScript Execution Analysis\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
       if (jsData.bootupTime.length > 0) {
         report += `## JavaScript Bootup Time\n`;
         const totalTime = jsData.bootupTime.reduce((sum, item) => sum + item.total, 0);
         report += `**Total JS Execution Time:** ${totalTime.toFixed(0)}ms\n\n`;
-        
+
         const topScripts = jsData.bootupTime
           .sort((a, b) => b.total - a.total)
           .slice(0, 5);
-          
+
         report += `### Top 5 Slowest Scripts\n`;
         topScripts.forEach((script, index) => {
           report += `${index + 1}. **${script.url.split('/').pop() || 'inline'}**\n`;
@@ -1275,22 +1706,23 @@ export class PageSpeedInsightsServer {
           report += `   - Parse & Compile: ${script.scriptParseCompile.toFixed(0)}ms\n\n`;
         });
       }
-      
+
       if (jsData.mainThreadWork.length > 0) {
         report += `## Main Thread Work Breakdown\n`;
         const sortedWork = jsData.mainThreadWork.sort((a, b) => b.duration - a.duration);
-        sortedWork.forEach(work => {
-          const percentage = (work.duration / sortedWork.reduce((sum, w) => sum + w.duration, 0) * 100).toFixed(1);
+        const totalWork = sortedWork.reduce((sum, w) => sum + w.duration, 0);
+        sortedWork.forEach((work) => {
+          const percentage = totalWork > 0 ? ((work.duration / totalWork) * 100).toFixed(1) : "0.0";
           report += `- **${work.groupLabel}:** ${work.duration.toFixed(0)}ms (${percentage}%)\n`;
         });
         report += `\n`;
       }
-      
+
       if (jsData.unusedJavaScript.length > 0) {
         report += `## Unused JavaScript\n`;
         const totalWasted = jsData.unusedJavaScript.reduce((sum, item) => sum + item.wastedBytes, 0);
         report += `**Total Unused:** ${(totalWasted / 1024).toFixed(1)} KB\n\n`;
-        
+
         jsData.unusedJavaScript
           .sort((a, b) => b.wastedBytes - a.wastedBytes)
           .slice(0, 5)
@@ -1300,11 +1732,11 @@ export class PageSpeedInsightsServer {
             report += `   - Total size: ${(item.totalBytes / 1024).toFixed(1)} KB\n\n`;
           });
       }
-      
+
       if (jsData.duplicatedJavaScript.length > 0) {
         report += `## Duplicated JavaScript\n`;
         report += `Found ${jsData.duplicatedJavaScript.length} duplicated modules:\n`;
-        jsData.duplicatedJavaScript.forEach(item => {
+        jsData.duplicatedJavaScript.forEach((item) => {
           report += `- **${item.source}:** ${(item.wastedBytes / 1024).toFixed(1)} KB wasted\n`;
         });
       }
@@ -1312,17 +1744,17 @@ export class PageSpeedInsightsServer {
       if (jsData.legacyJavaScript?.length > 0) {
         report += `## Legacy JavaScript\n`;
         report += `Found ${jsData.legacyJavaScript.length} legacy/polyfill modules:\n`;
-        jsData.legacyJavaScript.forEach(item => {
+        jsData.legacyJavaScript.forEach((item) => {
           report += `- **${item.source}:** ${(item.wastedBytes / 1024).toFixed(1)} KB wasted\n`;
         });
       }
-      
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1343,28 +1775,23 @@ export class PageSpeedInsightsServer {
   private async handleGetImageOptimizationDetails(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-image-optimization");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting image optimization details");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting image optimization details");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
       const imageData = ResponseParser.extractImageOptimizationData(result);
-      
+
       let report = `# Image Optimization Details\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
       let totalSavings = 0;
-      
+
       if (imageData.responsiveImages.length > 0) {
         report += `## Improperly Sized Images\n`;
-        imageData.responsiveImages.forEach(img => {
+        imageData.responsiveImages.forEach((img) => {
           totalSavings += img.wastedBytes;
           report += `- **${img.url.split('/').pop()}**\n`;
           report += `  - Could save: ${(img.wastedBytes / 1024).toFixed(1)} KB (${img.wastedPercent.toFixed(0)}%)\n`;
@@ -1374,45 +1801,45 @@ export class PageSpeedInsightsServer {
           report += `\n`;
         });
       }
-      
+
       if (imageData.offscreenImages.length > 0) {
         report += `## Offscreen Images (Should be lazy-loaded)\n`;
-        imageData.offscreenImages.forEach(img => {
+        imageData.offscreenImages.forEach((img) => {
           totalSavings += img.wastedBytes;
           report += `- **${img.url.split('/').pop()}**\n`;
           report += `  - Size: ${(img.totalBytes / 1024).toFixed(1)} KB\n`;
           report += `  - Not visible on initial load\n\n`;
         });
       }
-      
+
       if (imageData.unoptimizedImages.length > 0) {
         report += `## Unoptimized Images\n`;
-        imageData.unoptimizedImages.forEach(img => {
+        imageData.unoptimizedImages.forEach((img) => {
           totalSavings += img.wastedBytes;
           report += `- **${img.url.split('/').pop()}**\n`;
           report += `  - Could save: ${(img.wastedBytes / 1024).toFixed(1)} KB through better compression\n\n`;
         });
       }
-      
+
       if (imageData.modernFormats.length > 0) {
         report += `## Images Not Using Modern Formats\n`;
         report += `Consider WebP or AVIF formats for these images:\n`;
-        imageData.modernFormats.forEach(img => {
+        imageData.modernFormats.forEach((img) => {
           totalSavings += img.wastedBytes;
           report += `- **${img.url.split('/').pop()}**\n`;
           report += `  - Could save: ${(img.wastedBytes / 1024).toFixed(1)} KB with WebP\n\n`;
         });
       }
-      
+
       report += `## Total Potential Savings\n`;
       report += `**${(totalSavings / 1024 / 1024).toFixed(2)} MB** could be saved through image optimization\n`;
-      
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1433,35 +1860,30 @@ export class PageSpeedInsightsServer {
   private async handleGetRenderBlockingDetails(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-render-blocking");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting render-blocking details");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting render-blocking details");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
       const renderBlockingData = ResponseParser.extractRenderBlockingData(result);
-      
+
       let report = `# Render-Blocking Resources Analysis\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
       if (renderBlockingData.resources.length > 0) {
         report += `## Render-Blocking Resources\n`;
         report += `Found ${renderBlockingData.resources.length} render-blocking resources\n`;
         report += `**Total delay:** ${renderBlockingData.totalWastedMs}ms\n\n`;
-        
+
         renderBlockingData.resources.forEach((resource, index) => {
-          const fileType = resource.url.endsWith('.css') ? 'CSS' : 'JavaScript';
+          const fileType = resource.url.endsWith(".css") ? "CSS" : "JavaScript";
           report += `${index + 1}. **${resource.url.split('/').pop()}** (${fileType})\n`;
           report += `   - Size: ${(resource.totalBytes / 1024).toFixed(1)} KB\n`;
           report += `   - Blocking time: ${resource.wastedMs}ms\n\n`;
         });
-        
+
         report += `### How to Fix\n`;
         report += `- For CSS: Inline critical CSS and defer non-critical styles\n`;
         report += `- For JavaScript: Use \`async\` or \`defer\` attributes\n`;
@@ -1469,11 +1891,11 @@ export class PageSpeedInsightsServer {
       } else {
         report += `✅ No render-blocking resources found!\n\n`;
       }
-      
+
       if (renderBlockingData.criticalChains?.chains) {
         report += `## Critical Request Chains\n`;
         report += `Shows the loading dependency graph of resources\n\n`;
-        
+
         if (renderBlockingData.criticalChains.longestChain) {
           const chain = renderBlockingData.criticalChains.longestChain;
           report += `**Longest chain:**\n`;
@@ -1482,13 +1904,13 @@ export class PageSpeedInsightsServer {
           report += `- Size: ${(chain.transferSize / 1024).toFixed(1)} KB\n`;
         }
       }
-      
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1509,29 +1931,24 @@ export class PageSpeedInsightsServer {
   private async handleGetThirdPartyImpact(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-third-party");
-    
+
     try {
-      const input = { url: args.url, strategy: args.strategy || 'mobile' };
-      logger.info({ url: input.url, strategy: input.strategy }, "Getting third-party impact");
-      
-      const result = await this.client.analyzePageSpeed({
-        ...input,
-        category: ["performance"],
-        locale: "en",
-      }, correlationId);
-      
+      const clientInput = this.buildDiagnoseClientInput(args);
+      logger.info({ url: clientInput.url, strategy: clientInput.strategy }, "Getting third-party impact");
+
+      const result = await this.client.analyzePageSpeed(clientInput, correlationId);
       const thirdPartyData = ResponseParser.extractThirdPartyData(result);
-      
+
       let report = `# Third-Party Impact Analysis\n\n`;
-      report += `**URL:** ${input.url}\n`;
-      report += `**Strategy:** ${input.strategy}\n\n`;
-      
+      report += `**URL:** ${clientInput.url}\n`;
+      report += `**Strategy:** ${clientInput.strategy}\n\n`;
+
       if (thirdPartyData.summary.length > 0) {
         report += `## Summary\n`;
         report += `- **Total third-party size:** ${(thirdPartyData.totalTransferSize / 1024 / 1024).toFixed(2)} MB\n`;
         report += `- **Total blocking time:** ${thirdPartyData.totalBlockingTime}ms\n`;
         report += `- **Third-party providers:** ${thirdPartyData.summary.length}\n\n`;
-        
+
         report += `## Impact by Provider\n`;
         thirdPartyData.summary
           .sort((a, b) => b.blockingTime - a.blockingTime)
@@ -1540,10 +1957,10 @@ export class PageSpeedInsightsServer {
             report += `- **Transfer size:** ${(provider.transferSize / 1024).toFixed(1)} KB\n`;
             report += `- **Blocking time:** ${provider.blockingTime}ms\n`;
             report += `- **Main thread time:** ${provider.mainThreadTime}ms\n`;
-            
+
             if (provider.subItems?.items && provider.subItems.items.length > 0) {
               report += `- **Resources:**\n`;
-              provider.subItems.items.slice(0, 3).forEach(resource => {
+              provider.subItems.items.slice(0, 3).forEach((resource) => {
                 const filename = resource.url.split('/').pop() || resource.url.split('/')[2];
                 report += `  - ${filename}: ${(resource.transferSize / 1024).toFixed(1)} KB\n`;
               });
@@ -1553,22 +1970,22 @@ export class PageSpeedInsightsServer {
       } else {
         report += `✅ No significant third-party impact detected!\n\n`;
       }
-      
+
       if (thirdPartyData.facades.length > 0) {
         report += `## Recommended Facades\n`;
         report += `These third-party embeds can be replaced with lightweight facades:\n`;
-        thirdPartyData.facades.forEach(facade => {
+        thirdPartyData.facades.forEach((facade) => {
           report += `- **${facade.product}**: Could save ${(facade.transferSize / 1024).toFixed(1)} KB\n`;
         });
         report += `\nFacades load third-party content only when users interact with them.\n`;
       }
-      
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1589,81 +2006,90 @@ export class PageSpeedInsightsServer {
   private async handleGetFullAudit(args: any) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-full-audit");
-    
+
     try {
       const input = AnalyzePageSpeedSchema.parse({
         ...args,
         category: args.categories || args.category || ["performance", "accessibility", "best-practices", "seo"],
       });
+      const budget = args?.budget as PerformanceBudget | undefined;
       logger.info({ url: input.url, strategy: input.strategy }, "Getting full audit");
-      
-      const result = await this.client.analyzePageSpeed({
-        url: input.url,
-        strategy: input.strategy,
-        category: input.category,
-        locale: input.locale,
-        runs: input.runs,
-      }, correlationId);
-      
+
+      const result = await this.client.analyzePageSpeed(
+        {
+          url: input.url,
+          strategy: input.strategy,
+          category: input.category,
+          locale: input.locale,
+          runs: input.runs,
+          ...(input.engine ? { engine: input.engine } : {}),
+          ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+        },
+        correlationId
+      );
+
       const categoryData = ResponseParser.extractOtherCategories(result);
       const detailedMetrics = ResponseParser.extractDetailedMetrics(result);
-      
+
       let report = `# Full Lighthouse Audit\n\n`;
       report += `**URL:** ${input.url}\n`;
       report += `**Strategy:** ${input.strategy}\n\n`;
-      
+
       report += `## Scores Overview\n`;
       Object.entries(categoryData).forEach(([category, data]) => {
         if (data.score !== null) {
           const score = Math.round(data.score * 100);
-          const emoji = score >= 90 ? '🟢' : score >= 50 ? '🟠' : '🔴';
+          const emoji = score >= 90 ? "🟢" : score >= 50 ? "🟠" : "🔴";
           report += `- **${category.charAt(0).toUpperCase() + category.slice(1)}:** ${emoji} ${score}/100\n`;
         }
       });
       report += `\n`;
-      
+
       report += `## Detailed Metrics\n`;
       report += `### Core Web Vitals\n`;
-      report += `- **LCP:** ${detailedMetrics.largestContentfulPaint ? (detailedMetrics.largestContentfulPaint / 1000).toFixed(2) + 's' : 'N/A'}\n`;
-      report += `- **FID:** ${detailedMetrics.maxPotentialFID ? detailedMetrics.maxPotentialFID + 'ms' : 'N/A'}\n`;
-      report += `- **CLS:** ${detailedMetrics.cumulativeLayoutShift?.toFixed(3) || 'N/A'}\n\n`;
-      
+      report += `- **LCP:** ${typeof detailedMetrics.largestContentfulPaint === "number" ? (detailedMetrics.largestContentfulPaint / 1000).toFixed(2) + "s" : "N/A"}\n`;
+      report += `- **TBT (INP Lab Proxy):** ${typeof detailedMetrics.totalBlockingTime === "number" ? detailedMetrics.totalBlockingTime + "ms" : "N/A"}\n`;
+      report += `- **CLS:** ${typeof detailedMetrics.cumulativeLayoutShift === "number" ? detailedMetrics.cumulativeLayoutShift.toFixed(3) : "N/A"}\n\n`;
+
       report += `### Other Key Metrics\n`;
-      report += `- **FCP:** ${detailedMetrics.firstContentfulPaint ? (detailedMetrics.firstContentfulPaint / 1000).toFixed(2) + 's' : 'N/A'}\n`;
-      report += `- **Speed Index:** ${detailedMetrics.speedIndex ? (detailedMetrics.speedIndex / 1000).toFixed(2) + 's' : 'N/A'}\n`;
-      report += `- **TBT:** ${detailedMetrics.totalBlockingTime ? detailedMetrics.totalBlockingTime + 'ms' : 'N/A'}\n`;
-      report += `- **TTI:** ${detailedMetrics.timeToInteractive ? (detailedMetrics.timeToInteractive / 1000).toFixed(2) + 's' : 'N/A'}\n\n`;
-      
+      report += `- **FCP:** ${typeof detailedMetrics.firstContentfulPaint === "number" ? (detailedMetrics.firstContentfulPaint / 1000).toFixed(2) + "s" : "N/A"}\n`;
+      report += `- **Speed Index:** ${typeof detailedMetrics.speedIndex === "number" ? (detailedMetrics.speedIndex / 1000).toFixed(2) + "s" : "N/A"}\n`;
+      report += `- **TTI:** ${typeof detailedMetrics.timeToInteractive === "number" ? (detailedMetrics.timeToInteractive / 1000).toFixed(2) + "s" : "N/A"}\n\n`;
+
       // Key failing audits for each category
       Object.entries(categoryData).forEach(([category, data]) => {
         if (data.keyAudits.length > 0) {
           report += `## ${category.charAt(0).toUpperCase() + category.slice(1)} Issues\n`;
-          data.keyAudits.forEach(audit => {
+          data.keyAudits.forEach((audit) => {
             const score = audit.score !== null ? Math.round(audit.score * 100) : 0;
             report += `- **${audit.title}** (Score: ${score}/100)\n`;
             if (audit.description) {
-              report += `  ${audit.description.split('.')[0]}.\n`;
+              report += `  ${audit.description.split(".")[0]}.\n`;
             }
           });
           report += `\n`;
         }
       });
-      
+
       // Stack packs (framework-specific advice)
       const stackPacks = result.lighthouseResult?.stackPacks;
       if (stackPacks && stackPacks.length > 0) {
         report += `## Framework-Specific Advice\n`;
-        stackPacks.forEach(pack => {
+        stackPacks.forEach((pack) => {
           report += `Detected **${pack.title}** - framework-specific optimizations available in detailed data.\n`;
         });
       }
-      
+
+      if (budget) {
+        report += `\n${formatBudgetReport(evaluateBudget(result, budget))}\n`;
+      }
+
       return {
         content: [
           {
             type: "text",
             text: report,
-          }
+          },
         ],
       };
     } catch (error) {
@@ -1679,6 +2105,15 @@ export class PageSpeedInsightsServer {
         isError: true,
       };
     }
+  }
+
+  async connectTransport(transport: Transport): Promise<void> {
+    await this.server.connect(transport);
+  }
+
+  async close(): Promise<void> {
+    this.disconnectController.abort();
+    await this.server.close();
   }
 
   async start() {
@@ -1706,9 +2141,15 @@ export function isProcessEntrypoint(moduleUrl: string, argv1?: string): boolean 
 const isMain = isProcessEntrypoint(import.meta.url, process.argv[1]);
 
 if (isMain) {
-  const server = new PageSpeedInsightsServer();
-  server.start().catch((error) => {
-    console.error("Server failed to start:", error);
-    process.exit(1);
-  });
+  import("./cli.js")
+    .then(({ runCli }) => runCli(process.argv.slice(2)))
+    .then((outcome) => {
+      if (!outcome.keepAlive) {
+        process.exit(outcome.code);
+      }
+    })
+    .catch((error) => {
+      console.error("Server failed to start:", error);
+      process.exit(1);
+    });
 }

@@ -18,8 +18,8 @@
       "environmentVariables": [
         {
           "name": "GOOGLE_API_KEY",
-          "description": "Google API key with PageSpeed Insights API enabled",
-          "isRequired": true,
+          "description": "Optional Google API key for higher PSI quotas and Chrome UX Report field data",
+          "isRequired": false,
           "format": "string",
           "isSecret": true
         }
