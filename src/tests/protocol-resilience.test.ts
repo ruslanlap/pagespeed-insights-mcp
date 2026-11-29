@@ -2,10 +2,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import nock from "nock";
 import { PageSpeedInsightsServer, isProcessEntrypoint } from "../index.js";
 import { cache } from "../cache.js";
+
+function holdResponse() {
+  let release!: (response: [number, object]) => void;
+  const promise = new Promise<[number, object]>((resolve) => { release = resolve; });
+  return { promise, resolve: release };
+}
 
 vi.mock("../env.js", () => ({
   validateEnv: () => {},
@@ -130,22 +135,80 @@ describe("Agent Alpha: Protocol & Transport Resilience", () => {
     expect(result.structuredContent.truncated).toBe(true);
   });
 
-  it("sends progress notifications when progressToken is provided", async () => {
-    mockUpstream(makeHugePsiResponse());
+  it("keeps progress isolated when overlapping tool calls finish out of order", async () => {
+    const firstUrl = `${url}/slow`;
+    const held = holdResponse();
+    const slow = nock("https://www.googleapis.com")
+      .get("/pagespeedonline/v5/runPagespeed")
+      .query((q) => q.url === firstUrl)
+      .reply(() => held.promise);
+    mockUpstream(makeHugePsiResponse(), 200, { url });
+    const firstProgress = vi.fn();
+    const secondProgress = vi.fn();
+    const first = client.callTool({
+      name: "pagespeed_analyze_page", arguments: { url: firstUrl, report: "full" },
+    }, undefined, { onprogress: firstProgress });
+    try {
+      await vi.waitFor(() => expect(slow.isDone()).toBe(true));
+      const second = await client.callTool({
+        name: "pagespeed_analyze_page", arguments: { url, report: "full" },
+      }, undefined, { onprogress: secondProgress });
+      expect(second.isError).toBeFalsy();
+      expect(secondProgress.mock.calls.map(([p]) => p.progress)).toEqual([1]);
+      expect(firstProgress).not.toHaveBeenCalled();
+    } finally {
+      held.resolve([200, makeHugePsiResponse()]);
+      await first;
+    }
+    expect(firstProgress.mock.calls.map(([p]) => p.progress)).toEqual([1]);
+  });
 
-    const notifications: any[] = [];
-    client.setNotificationHandler(ProgressNotificationSchema, (notification) => {
-      notifications.push(notification);
-    });
+  it("runs batch URLs up to the request limit and reports each outcome in input order", async () => {
+    const urls = [1, 2, 3, 4].map((i) => `${url}/${i}`);
+    const body = makeHugePsiResponse();
+    body.lighthouseResult.audits["huge-audit"].title = "Large script";
+    const held = urls.slice(0, 3).map(holdResponse);
+    const scopes = held.map((gate, i) => nock("https://www.googleapis.com")
+      .get("/pagespeedonline/v5/runPagespeed")
+      .query((q) => q.url === urls[i])
+      .reply(() => gate.promise));
+    const fourth = mockUpstream(body, 200, { url: urls[3] });
+    const progress = vi.fn();
+    const call = client.callTool({ name: "pagespeed_analyze_batch", arguments: { urls } },
+      undefined, { onprogress: progress });
+    try {
+      await vi.waitFor(() => expect(scopes.every((scope) => scope.isDone())).toBe(true));
+      expect(fourth.isDone()).toBe(false);
+      held[1].resolve([400, { error: { message: "Cannot analyze URL" } }]);
+      await vi.waitFor(() => expect(fourth.isDone()).toBe(true));
+    } finally {
+      for (const gate of held) gate.resolve([200, body]);
+      await call;
+    }
+    const result = (await call).structuredContent?.result as { results: Array<{ url: string }> };
+    expect(result.results.map((item) => item.url)).toEqual(urls);
+    expect(result.results[1]).toMatchObject({ error: expect.stringContaining("Cannot analyze URL") });
+    expect(progress.mock.calls.map(([p]) => p.progress)).toEqual([1, 2, 3, 4]);
+  });
 
-    const result = (await client.callTool({
-      name: "pagespeed_analyze_page",
-      arguments: { url, report: "summary" },
-      _meta: { progressToken: "token-42" },
-    })) as any;
-
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent.tool).toBe("pagespeed_analyze_page");
+  it.each([
+    ["pagespeed_analyze_page", { report: "summary" }],
+    ["pagespeed_diagnose_page", { focus: "render-blocking" }],
+  ])("starts desktop before mobile finishes for %s", async (name, args) => {
+    const held = holdResponse();
+    nock("https://www.googleapis.com")
+      .get("/pagespeedonline/v5/runPagespeed")
+      .query((q) => q.strategy === "mobile")
+      .reply(() => held.promise);
+    const desktop = mockUpstream(makeHugePsiResponse(), 200, { strategy: "desktop" });
+    const call = client.callTool({ name, arguments: { ...args, url, strategy: "both" } });
+    try {
+      await vi.waitFor(() => expect(desktop.isDone()).toBe(true));
+    } finally {
+      held.resolve([200, makeHugePsiResponse()]);
+      await call;
+    }
+    expect((await call).isError).toBeFalsy();
   });
 
   it("marks result as isError when one strategy fails in strategy=both", async () => {

@@ -11,6 +11,7 @@ import {
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { realpathSync } from "fs";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
@@ -52,6 +53,7 @@ export class PageSpeedInsightsServer {
   private recommendationsEngine: PerformanceRecommendationsEngine;
   private logger = getLogger();
   private readonly disconnectController = new AbortController();
+  private readonly progress = new AsyncLocalStorage<() => void>();
 
   constructor() {
     // Validate environment first
@@ -109,7 +111,7 @@ export class PageSpeedInsightsServer {
 
     this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
-      const progressToken = (request.params._meta as any | undefined)?.progressToken;
+      const progressToken = request.params._meta?.progressToken;
 
       // Long multirun calls (runs>1 → minutes) time out in most clients.
       // Clients reset their timeout on progress notifications, so when a token
@@ -117,31 +119,34 @@ export class PageSpeedInsightsServer {
       // tens of seconds and no in-loop callback can cover that gap.
       let keepalive: ReturnType<typeof setInterval> | undefined;
       let done = 0;
+      let active = true;
       const notify = async () => {
-        if (progressToken === undefined) return;
+        if (!active || progressToken === undefined) return;
         try {
           await extra.sendNotification({
             method: "notifications/progress",
-            params: { progressToken, progress: done, total: 100 },
+            params: { progressToken, progress: done },
           });
         } catch { /* client gone; the main call will fail anyway */ }
       };
       if (progressToken !== undefined) {
         keepalive = setInterval(() => void notify(), 10_000);
-        (globalThis as any).__psiProgress = () => { done++; void notify(); };
       }
 
       try {
         const signal = extra.signal
           ? AbortSignal.any([extra.signal, this.disconnectController.signal])
           : this.disconnectController.signal;
-        return await this.client.withSignal(signal, () => this.dispatchTool(name, args));
+        const dispatch = () => this.client.withSignal(signal, () => this.dispatchTool(name, args));
+        return await (progressToken === undefined
+          ? dispatch()
+          : this.progress.run(() => { done++; void notify(); }, dispatch));
       } catch (error) {
         const detail = error instanceof Error ? error.message : "Invalid tool arguments.";
         return this.toolError(`${detail} Review the tool schema and correct the highlighted field.`);
       } finally {
+        active = false;
         if (keepalive) clearInterval(keepalive);
-        delete (globalThis as any).__psiProgress;
       }
     });
   }
@@ -208,8 +213,10 @@ export class PageSpeedInsightsServer {
   }
 
   private async handleBothStrategies(name: string, input: Record<string, unknown>, responseFormat: unknown) {
-    const mobile = await this.dispatchTool(name, { ...input, strategy: "mobile" });
-    const desktop = await this.dispatchTool(name, { ...input, strategy: "desktop" });
+    const [mobile, desktop] = await Promise.all([
+      this.dispatchTool(name, { ...input, strategy: "mobile" }),
+      this.dispatchTool(name, { ...input, strategy: "desktop" }),
+    ]);
     return this.toV2Result(name, {
       content: [{ type: "text", text: `## Mobile\n\n${mobile.content[0].text}\n\n## Desktop\n\n${desktop.content[0].text}` }],
       structuredData: { mobile: mobile.structuredContent.result, desktop: desktop.structuredContent.result },
@@ -251,7 +258,7 @@ export class PageSpeedInsightsServer {
       const input = AnalyzePageSpeedSchema.parse(args);
       logger.info({ url: input.url, strategy: input.strategy }, "Starting PageSpeed analysis");
       
-      const result = await this.client.analyzePageSpeed(input, correlationId, (globalThis as any).__psiProgress as (() => void) | undefined);
+      const result = await this.client.analyzePageSpeed(input, correlationId, this.progress.getStore());
       
       return {
         content: [
@@ -290,7 +297,7 @@ export class PageSpeedInsightsServer {
         category,
       };
       
-      const result = await this.client.analyzePageSpeed(fullInput, correlationId);
+      const result = await this.client.analyzePageSpeed(fullInput, correlationId, this.progress.getStore());
       const summary = this.createPerformanceSummary(result, input);
       
       return {
@@ -453,7 +460,7 @@ export class PageSpeedInsightsServer {
       const result = await this.client.analyzePageSpeed(
         { url: input.url, strategy: input.strategy, category: ["performance"], locale: "en", runs: input.runs },
         correlationId,
-        (globalThis as any).__psiProgress as (() => void) | undefined
+        this.progress.getStore()
       );
       const mr = (result as any).multirun as
         | { stats: any; scores: Record<string, any>; metrics: Record<string, any> }
@@ -660,13 +667,10 @@ export class PageSpeedInsightsServer {
     try {
       const input = BatchAnalysisSchema.parse(args);
       logger.info({ urlCount: input.urls.length }, "Starting batch analysis");
-      
-      const results: Array<{ url: string; result?: any; error?: string }> = [];
-      
-      for (let i = 0; i < input.urls.length; i++) {
-        const url = input.urls[i];
+      const onUrlComplete = this.progress.getStore();
+      const results = await Promise.all(input.urls.map(async (url) => {
         try {
-          logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
+          logger.info({ url }, "Analyzing URL");
           
           const result = await this.client.analyzePageSpeed({
             url,
@@ -675,18 +679,20 @@ export class PageSpeedInsightsServer {
             locale: input.locale,
           }, correlationId);
           
-          results.push({
+          return {
             url,
             result: input.report === "full"
               ? this.formatAnalysisReport(result, { url, strategy: input.strategy, category: input.category, locale: input.locale })
               : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
-          });
+          };
         } catch (error) {
           const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
           logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
-          results.push({ url, error: urlErrorMessage });
+          return { url, error: urlErrorMessage };
+        } finally {
+          onUrlComplete?.();
         }
-      }
+      }));
       
       return {
         content: [

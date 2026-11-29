@@ -175,6 +175,25 @@ describe("PageSpeedClient HTTP behavior", () => {
     expect(progress).toHaveBeenCalledTimes(2);
   });
 
+  it("lets another request use the only slot between fresh runs", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const scope = psi().times(3).reply(200, response());
+    const progress = vi.fn();
+    const multi = client.analyzePageSpeed({ ...input, runs: 2 }, "multi", progress);
+    await until(() => progress.mock.calls.length === 1);
+    let otherFinished = false;
+    const other = client.analyzePageSpeed({ ...input, url: "https://example.com/other" }, "other")
+      .then(() => { otherFinished = true; });
+    try {
+      await until(() => otherFinished);
+      expect(progress).toHaveBeenCalledTimes(1);
+    } finally {
+      await vi.advanceTimersByTimeAsync(65_000);
+      await Promise.all([multi, other]);
+    }
+    expect(scope.isDone()).toBe(true);
+  });
+
   it("cancels during the multirun wait without another HTTP call", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     psi().reply(200, response());

@@ -135,8 +135,10 @@ export class PageSpeedClient {
     onRunComplete?: () => void
   ): Promise<PageSpeedInsightsResponse> {
     if (input.strategy === "both") {
-      const mobile = await this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete);
-      const desktop = await this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete);
+      const [mobile, desktop] = await Promise.all([
+        this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
+        this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
+      ]);
       return {
         ...mobile,
         desktopResult: desktop,
@@ -145,16 +147,17 @@ export class PageSpeedClient {
     }
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
     const runs = Math.max(1, Math.min(5, input.runs ?? 1));
-    
-    return this.limiter(async () => {
+    const cacheKey = createPSICacheKey(input.url, input.strategy, input.category || ["performance"], input.locale);
+    const url = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
+    url.searchParams.set("url", input.url);
+    url.searchParams.set("key", this.apiKey);
+    url.searchParams.set("strategy", input.strategy);
+    url.searchParams.set("locale", input.locale);
+    input.category?.forEach((cat) => url.searchParams.append("category", cat));
+
+    const request = () => this.limiter(async (): Promise<PageSpeedInsightsResponse> => {
       if (this.requestSignals.getStore()?.aborted) throw this.cancelledError();
-      const cacheKey = createPSICacheKey(
-        input.url,
-        input.strategy,
-        input.category || ["performance"],
-        input.locale
-      );
-      
+
       // Try cache first (only for single-run requests: a multirun exists to
       // measure fresh, replaying our own cache would defeat it)
       if (runs === 1) {
@@ -164,56 +167,45 @@ export class PageSpeedClient {
           return cached;
         }
       }
-      
+
       logger.info({ url: input.url, strategy: input.strategy, runs }, "Starting PSI analysis");
-      
-      const url = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
-      url.searchParams.set("url", input.url);
-      url.searchParams.set("key", this.apiKey);
-      url.searchParams.set("strategy", input.strategy);
-      url.searchParams.set("locale", input.locale);
-      
-      if (input.category && input.category.length > 0) {
-        input.category.forEach((cat: string) => url.searchParams.append("category", cat));
-      }
-      
       const data = await this.makeRequest(url.toString(), correlationId);
-      
-      if (runs === 1) {
-        cache.set(cacheKey, data, this.cacheTTL);
-        return data as PageSpeedInsightsResponse;
-      }
-      
-      // Multirun: collect N analyses, wait out Google's ~1min re-analysis
-      // window between calls so runs are genuinely distinct.
-      const all: PageSpeedInsightsResponse[] = [data as PageSpeedInsightsResponse];
-      onRunComplete?.();
-      for (let i = 1; i < runs; i++) {
-        await new Promise<void>((resolve, reject) => {
-          const signal = this.requestSignals.getStore();
-          if (signal?.aborted) return reject(this.cancelledError());
-          const onAbort = () => {
-            clearTimeout(timer);
-            reject(this.cancelledError());
-          };
-          const timer = setTimeout(() => {
-            signal?.removeEventListener("abort", onAbort);
-            resolve();
-          }, 65_000);
-          signal?.addEventListener("abort", onAbort, { once: true });
-        });
-        try {
-          all.push(await this.makeRequest(url.toString(), correlationId) as PageSpeedInsightsResponse);
-          onRunComplete?.();
-        } catch (e) {
-          if (e instanceof Error && e.name === "AbortError") throw e;
-          logger.warn({ run: i + 1, error: e instanceof Error ? e.message : String(e) }, "Run failed, continuing with fewer");
-        }
-      }
-      const multirun = summariseMultirun(all);
-      multirun.stats.requested = runs;
-      return { ...all[0], multirun };
+      if (runs === 1) cache.set(cacheKey, data, this.cacheTTL);
+      return data;
     });
+
+    const data = await request();
+    onRunComplete?.();
+    if (runs === 1) return data;
+
+    // Wait out Google's ~1min re-analysis window without holding a request slot.
+    const all = [data];
+    for (let i = 1; i < runs; i++) {
+      await new Promise<void>((resolve, reject) => {
+        const signal = this.requestSignals.getStore();
+        if (signal?.aborted) return reject(this.cancelledError());
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(this.cancelledError());
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, 65_000);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        all.push(await request());
+        onRunComplete?.();
+      } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") throw e;
+        logger.warn({ run: i + 1, error: e instanceof Error ? e.message : String(e) }, "Run failed, continuing with fewer");
+      }
+    }
+    const multirun = summariseMultirun(all);
+    multirun.stats.requested = runs;
+    const result = { ...data, multirun };
+    return result;
   }
 
   // Shared CrUX POST with retry — ponytail: one helper for both CrUX methods,

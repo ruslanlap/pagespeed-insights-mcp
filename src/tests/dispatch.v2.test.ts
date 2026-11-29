@@ -103,7 +103,7 @@ describe("v2 dispatchTool routing (public tool surface)", () => {
       await callDispatch(server, "pagespeed_analyze_page", {
         url: "https://example.com", report: "summary", runs: 3, locale: "uk-UA", categories: ["seo"],
       });
-      expect(spy).toHaveBeenCalledWith(expect.objectContaining({ runs: 3, locale: "uk-UA", category: ["performance", "seo"] }), expect.any(String));
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining({ runs: 3, locale: "uk-UA", category: ["performance", "seo"] }), expect.any(String), undefined);
     } finally {
       spy.mockRestore();
     }
