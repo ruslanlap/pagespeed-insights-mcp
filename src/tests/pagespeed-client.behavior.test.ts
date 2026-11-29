@@ -24,6 +24,7 @@ describe("PageSpeedClient HTTP behavior", () => {
   let client: PageSpeedClient;
   beforeEach(() => {
     config.RETRY_ATTEMPTS = 0;
+    config.MAX_CONCURRENCY = 1;
     client = new PageSpeedClient();
     cache.clear();
     nock.disableNetConnect();
@@ -70,6 +71,24 @@ describe("PageSpeedClient HTTP behavior", () => {
     expect(result).toEqual({ ...response(), desktopResult: response(0.9) });
     expect(await client.analyzePageSpeed({ ...input, strategy: "both" }, "cached")).toEqual(result);
     expect(scope.isDone()).toBe(true);
+  });
+
+  it("stops desktop multiruns when mobile fails in a dual-strategy analysis", async () => {
+    config.MAX_CONCURRENCY = 2;
+    client = new PageSpeedClient();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const progress = vi.fn();
+    nock("https://www.googleapis.com").get("/pagespeedonline/v5/runPagespeed")
+      .query(q => q.strategy === "mobile").reply(async () => {
+        await until(() => progress.mock.calls.length === 1);
+        return [400, "mobile failed"];
+      });
+    nock("https://www.googleapis.com").get("/pagespeedonline/v5/runPagespeed")
+      .query(q => q.strategy === "desktop").reply(200, response());
+    await expect(client.analyzePageSpeed({ ...input, strategy: "both", runs: 2 }, "both", progress))
+      .rejects.toThrow("mobile failed");
+    expect(progress).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("sends page and origin CrUX bodies and isolates scope and form factor", async () => {

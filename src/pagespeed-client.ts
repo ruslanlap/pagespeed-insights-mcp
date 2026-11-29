@@ -135,15 +135,20 @@ export class PageSpeedClient {
     onRunComplete?: () => void
   ): Promise<PageSpeedInsightsResponse> {
     if (input.strategy === "both") {
-      const [mobile, desktop] = await Promise.all([
-        this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
-        this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
-      ]);
-      return {
-        ...mobile,
-        desktopResult: desktop,
-        // ponytail: report renders desktopResult via its own multirun block; no deep merge
-      };
+      const group = new AbortController();
+      return this.withSignal(this.requestSignal(group), async () => {
+        try {
+          const [mobile, desktop] = await Promise.all([
+            this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
+            this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
+          ]);
+          return { ...mobile, desktopResult: desktop };
+        } catch (error) {
+          // A combined report requires both results; don't keep polling for one alone.
+          group.abort();
+          throw error;
+        }
+      });
     }
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
     const runs = Math.max(1, Math.min(5, input.runs ?? 1));
