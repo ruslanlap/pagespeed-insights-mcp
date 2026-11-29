@@ -240,8 +240,8 @@ describe("public MCP workflow contract", () => {
     expect(result.isError).toBeFalsy();
     for (const evidence of diagnosticEvidence[focus]) expect(text(result)).toContain(evidence);
     if (focus === "visual") {
-      expect(data(result).finalScreenshot.data).toBe("data:image/jpeg;base64,mobile");
-      expect(data(result).filmstrip[0]).toMatchObject({ timing: 500, data: "frame-mobile" });
+      expect(data(result).finalScreenshot).toEqual({ width: 360, height: 640 });
+      expect(data(result).filmstrip[0]).toMatchObject({ timing: 500 });
     }
   });
 
@@ -253,7 +253,7 @@ describe("public MCP workflow contract", () => {
     const evidence = JSON.stringify(data(result));
     expect(evidence).toContain("mobile");
     const desktopEvidence: Record<string, string> = {
-      visual: "data:image/jpeg;base64,desktop", elements: "img.desktop", network: "desktop.js",
+      visual: "img.desktop", elements: "img.desktop", network: "desktop.js",
       javascript: "desktop-duplicate.js", images: "desktop.png", "render-blocking": "desktop.css", "third-parties": "desktop Analytics",
     };
     expect(evidence).toContain(desktopEvidence[focus]);

@@ -69,6 +69,7 @@ import {
 
 const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
 const CHARACTER_LIMIT = 25_000;
+const TRUNCATION_MESSAGE = `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`;
 
 interface CruxMetricTrend {
   metric: string;
@@ -90,37 +91,36 @@ const CRUX_CWV_METRICS: Array<[string, string]> = [
   ["first_contentful_paint", "First Contentful Paint"],
 ];
 
-function stripLargeBase64Fields(value: unknown, depth = 0): unknown {
-  if (depth > 8 || value === null || value === undefined) return value;
+function compactLargeJsonResult(value: unknown, maxChars: number): unknown {
   if (typeof value === "string") {
-    if (value.length > 512 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=]{512,}$/.test(value))) {
-      return "[omitted base64 image data due to size limit]";
+    let low = 0;
+    let high = Math.min(value.length, maxChars);
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (JSON.stringify(value.slice(0, mid)).length <= maxChars) low = mid;
+      else high = mid - 1;
     }
-    return value;
+    // A prefix's encoded size can shrink when it completes a surrogate pair.
+    // Verify the chosen boundary rather than assuming every shorter slice fits.
+    const prefix = value.slice(0, low);
+    return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => stripLargeBase64Fields(item, depth + 1));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = stripLargeBase64Fields(v, depth + 1);
+  if (value && typeof value === "object") {
+    const array = Array.isArray(value);
+    const entries: Array<[string, unknown]> = [];
+    let remaining = maxChars - 2; // braces or brackets
+    // ponytail: keep whole top-level entries; add per-tool summaries if one large field hides needed detail.
+    for (const [key, item] of Object.entries(value)) {
+      const encoded = JSON.stringify(item);
+      if (encoded === undefined) continue;
+      const length = encoded.length + (array ? 0 : JSON.stringify(key).length + 1) + (entries.length ? 1 : 0);
+      if (length > remaining) continue;
+      entries.push([key, item]);
+      remaining -= length;
     }
-    return out;
+    return array ? entries.map(([, item]) => item) : Object.fromEntries(entries);
   }
-  return value;
-}
-
-function compactLargeJsonResult(parsed: unknown, maxChars: number): unknown {
-  const stripped = stripLargeBase64Fields(parsed);
-  const serialized = JSON.stringify(stripped, null, 2);
-  if (serialized.length <= maxChars) {
-    return stripped;
-  }
-  return {
-    summary: "Response truncated because serialized JSON exceeded the 25,000-character limit.",
-    preview: serialized.slice(0, Math.max(500, maxChars - 300)),
-  };
+  return null;
 }
 
 export class PageSpeedInsightsServer {
@@ -230,7 +230,10 @@ export class PageSpeedInsightsServer {
         );
       } catch (error) {
         const detail = error instanceof Error ? error.message : "Invalid tool arguments.";
-        return this.toolError(`${detail} Review the tool schema and correct the highlighted field.`);
+        const result = this.toolError(`${detail} Review the tool schema and correct the highlighted field.`);
+        return args?.responseFormat === "json" && V2_TOOLS.some((tool) => tool.name === name)
+          ? this.toV2Result(name, result, "json")
+          : result;
       } finally {
         if (keepalive) clearInterval(keepalive);
       }
@@ -380,16 +383,15 @@ export class PageSpeedInsightsServer {
   }
 
   private toV2Result(tool: string, result: any, responseFormat: unknown): any {
-    const rawText = result.content?.find((item: { type: string }) => item.type === "text")?.text ?? "";
-    const extraContent = (result.content ?? []).filter(
-      (item: { type: string }) => item.type !== "text"
-    );
-    const truncated = rawText.length > CHARACTER_LIMIT;
+    const { content = [], structuredData, ...metadata } = result;
+    const rawText = content.find((item: { type: string }) => item.type === "text")?.text ?? "";
+    const json = responseFormat === "json";
+    const truncated = !json && rawText.length > CHARACTER_LIMIT;
     const text = truncated
       ? `${rawText.slice(0, CHARACTER_LIMIT)}\n\n[Truncated at ${CHARACTER_LIMIT} characters. Request a focused diagnostic or a summary report to reduce output.]`
       : rawText;
-    let parsed: unknown = result.structuredData ?? text;
-    if (result.structuredData === undefined) {
+    let parsed: unknown = structuredData ?? text;
+    if (structuredData === undefined) {
       try {
         parsed = JSON.parse(text);
       } catch {
@@ -400,35 +402,32 @@ export class PageSpeedInsightsServer {
     let structuredContent: Record<string, unknown> = {
       tool,
       result: parsed,
-      ...(truncated
-        ? {
-            truncated: true,
-            truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`,
-          }
-        : {}),
+      ...(truncated ? { truncated: true, truncationMessage: TRUNCATION_MESSAGE } : {}),
     };
 
-    if (responseFormat === "json") {
+    if (json) {
       let jsonText = JSON.stringify(structuredContent, null, 2);
-      if (jsonText.length > CHARACTER_LIMIT && !truncated) {
-        structuredContent = {
-          tool,
-          result: compactLargeJsonResult(parsed, CHARACTER_LIMIT - 500),
-          truncated: true,
-          truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`,
-        };
-        jsonText = JSON.stringify(structuredContent, null, 2);
+      if (jsonText.length > CHARACTER_LIMIT) jsonText = JSON.stringify(structuredContent);
+      if (jsonText.length > CHARACTER_LIMIT) {
+        const fallback = { tool, result: null, truncated: true, truncationMessage: TRUNCATION_MESSAGE };
+        const maxChars = CHARACTER_LIMIT - JSON.stringify(fallback).length + "null".length;
+        structuredContent = { ...fallback, result: compactLargeJsonResult(parsed, maxChars) };
+        jsonText = JSON.stringify(structuredContent);
+        if (jsonText.length > CHARACTER_LIMIT) {
+          structuredContent = fallback;
+          jsonText = JSON.stringify(fallback);
+        }
       }
       return {
-        ...result,
+        ...metadata,
         content: [{ type: "text", text: jsonText }],
         structuredContent,
       };
     }
 
     return {
-      ...result,
-      content: [{ type: "text", text }, ...extraContent],
+      ...metadata,
+      content: [{ type: "text", text }, ...content.filter((item: { type: string }) => item.type !== "text")],
       structuredContent,
     };
   }
@@ -1516,8 +1515,22 @@ export class PageSpeedInsightsServer {
         report += `\n`;
       }
 
+      const { finalScreenshot, filmstrip, fullPageScreenshot } = visualData;
+      const region = (node: typeof elementData.lcpElement) => node && ({
+        selector: node.selector,
+        boundingRect: node.boundingRect,
+      });
       return {
-        structuredData: visualData,
+        structuredData: {
+          finalScreenshot: finalScreenshot && { width: finalScreenshot.width, height: finalScreenshot.height },
+          filmstrip: filmstrip.map(({ timing, timestamp }) => ({ timing, timestamp })),
+          fullPageScreenshot: fullPageScreenshot && {
+            screenshot: { width: fullPageScreenshot.screenshot.width, height: fullPageScreenshot.screenshot.height },
+            nodes: fullPageScreenshot.nodes,
+          },
+          lcpElement: region(elementData.lcpElement),
+          clsElements: elementData.clsElements.map(({ node, score }) => ({ node: region(node), score })),
+        },
         content: [
           {
             type: "text",

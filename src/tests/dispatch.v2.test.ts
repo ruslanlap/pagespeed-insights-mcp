@@ -379,7 +379,7 @@ describe("v2 toV2Result envelope", () => {
     expect(parsed.result).toBeDefined();
   });
 
-  it("keeps visual image data in the JSON envelope", async () => {
+  it("keeps visual metadata but not image data in the JSON envelope", async () => {
     const response = mockPsiResponse();
     (response.lighthouseResult.audits as any)["final-screenshot"] = {
       details: { data: "data:image/jpeg;base64,visual-test", width: 360, height: 640 },
@@ -390,7 +390,45 @@ describe("v2 toV2Result envelope", () => {
       url: "https://example.com", focus: "visual", responseFormat: "json",
     });
 
-    expect(JSON.parse(result.content[0].text).result.finalScreenshot.data).toContain("visual-test");
+    expect(result.content).toHaveLength(1);
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+    expect(result.structuredContent.result.finalScreenshot).toEqual({ width: 360, height: 640 });
+    expect(JSON.stringify(result)).not.toContain("visual-test");
+  });
+
+  it.each([
+    ["escaping below the raw text limit", '"'.repeat(15_000)],
+    ["escaping above the raw text limit", '"'.repeat(26_000)],
+    ["oversized plain text", "x".repeat(250_000)],
+    ["control characters and lone surrogates", "\u0000\ud800\\\n".repeat(15_000)],
+  ])("bounds serialized JSON for %s", (_label, input) => {
+    const format = (text: string) => (server as any).toV2Result(
+      "pagespeed_analyze_page", { content: [{ type: "text", text }] }, "json"
+    );
+    const { content, structuredContent } = format(`Useful report heading\n${input}`);
+    expect(content).toHaveLength(1);
+    expect(content[0].text.length).toBeLessThanOrEqual(25_000);
+    expect(JSON.parse(content[0].text)).toEqual(structuredContent);
+    expect(structuredContent.truncated).toBe(true);
+    expect(structuredContent.result).toContain("Useful report heading");
+  });
+
+  it.each([
+    { label: "object", input: { huge: { report: '"'.repeat(40_000) }, score: 88 } },
+    { label: "array", input: [{ report: '"'.repeat(40_000) }, { score: 88 }] },
+  ])("keeps fitting metadata in an oversized JSON $label", ({ input }) => {
+    const format = () => (server as any).toV2Result(
+      "pagespeed_analyze_page", { content: [{ type: "text", text: JSON.stringify(input) }] }, "json"
+    );
+    const result = format();
+    const { text } = result.content[0];
+    expect(text.length).toBeLessThanOrEqual(25_000);
+    expect(JSON.parse(text)).toEqual(result.structuredContent);
+    expect(result.structuredContent).toMatchObject({
+      truncated: true,
+      result: Array.isArray(input) ? [{ score: 88 }] : { score: 88 },
+    });
+    expect(format().content[0].text).toBe(text);
   });
 
   it("marks truncated responses and keeps the truncation message", async () => {
