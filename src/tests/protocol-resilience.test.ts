@@ -191,6 +191,19 @@ describe("Agent Alpha: Protocol & Transport Resilience", () => {
     expect(progress.mock.calls.map(([p]) => p.progress)).toEqual([1, 2, 3, 4]);
   });
 
+  it.each([false, true])("reuses results for duplicate batch URLs (initial failure: %s)", async (failsFirst) => {
+    const body = makeHugePsiResponse();
+    body.lighthouseResult.audits["huge-audit"].title = "Large script";
+    if (failsFirst) mockUpstream({}, 429, { url });
+    mockUpstream(body, 200, { url });
+    const urls = failsFirst ? [url, url, url] : [url, url];
+
+    const call = await client.callTool({ name: "pagespeed_analyze_batch", arguments: { urls } });
+    expect(call.structuredContent?.result).toMatchObject({
+      summary: { total: urls.length, successful: 2, failed: failsFirst ? 1 : 0 },
+    });
+  });
+
   it.each([
     ["pagespeed_analyze_page", { report: "summary" }],
     ["pagespeed_diagnose_page", { focus: "render-blocking" }],

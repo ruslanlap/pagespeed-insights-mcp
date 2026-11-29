@@ -668,7 +668,7 @@ export class PageSpeedInsightsServer {
       const input = BatchAnalysisSchema.parse(args);
       logger.info({ urlCount: input.urls.length }, "Starting batch analysis");
       const onUrlComplete = this.progress.getStore();
-      const results = await Promise.all(input.urls.map(async (url) => {
+      const analyze = async (url: string) => {
         try {
           logger.info({ url }, "Analyzing URL");
           
@@ -692,6 +692,14 @@ export class PageSpeedInsightsServer {
         } finally {
           onUrlComplete?.();
         }
+      };
+      // Only duplicate URLs wait for the prior attempt to populate the cache.
+      const pending = new Map<string, ReturnType<typeof analyze>>();
+      const results = await Promise.all(input.urls.map((url) => {
+        const previous = pending.get(url);
+        const next = previous ? previous.then(() => analyze(url)) : analyze(url);
+        pending.set(url, next);
+        return next;
       }));
       
       return {
