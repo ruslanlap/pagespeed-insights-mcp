@@ -1,4 +1,8 @@
-# Unreleased
+# Changelog
+
+GitHub Releases is the source of truth for [current release notes](https://github.com/ruslanlap/pagespeed-insights-mcp/releases/latest) and [version history](https://github.com/ruslanlap/pagespeed-insights-mcp/releases). The sections below are historical notes.
+
+## Earlier development highlights
 
 ### Features
 
