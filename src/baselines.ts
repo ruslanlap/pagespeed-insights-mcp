@@ -36,7 +36,7 @@ function baselinesDir(): string {
     return resolve(process.env.PAGESPEED_BASELINES_DIR);
   }
   const root = findProjectDir();
-  if (root !== resolve(process.cwd()) || existsSync(join(root, ".pagespeed.json"))) {
+  if (existsSync(join(root, ".git")) || existsSync(join(root, ".pagespeed.json"))) {
     const config = loadProjectConfig(root);
     return config?.baselinesDir
       ? resolve(root, config.baselinesDir)

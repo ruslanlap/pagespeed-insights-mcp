@@ -350,6 +350,17 @@ describe("CLI and MCP project workflows", () => {
     expect(existsSync(join(tempDir, "isolated"))).toBe(false);
   });
 
+  it("uses the checkout store when the working directory is the Git root", async () => {
+    cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(tempDir);
+    vi.stubEnv("PAGESPEED_BASELINES_DIR", undefined);
+    vi.stubEnv("HOME", tempDir);
+    writeFileSync(join(tempDir, ".git"), "gitdir: /not-used-by-discovery\n");
+    setLocalLighthouseRunner(async () => sampleResponse({}));
+    expect((await runCli(["check", "http://localhost:3000", "--save-baseline"])).code).toBe(0);
+    expect(existsSync(join(tempDir, ".pagespeed", "baselines.json"))).toBe(true);
+    expect(existsSync(join(tempDir, ".pagespeed-mcp"))).toBe(false);
+  });
+
   it("uses the legacy home store outside a project and respects config-relative and environment overrides", async () => {
     const subdir = useSubdirectory();
     vi.stubEnv("PAGESPEED_BASELINES_DIR", undefined);
