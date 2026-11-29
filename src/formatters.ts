@@ -70,7 +70,6 @@ export function evaluateMetric(
     "largest_contentful_paint": { good: 2500, mediocre: 4000 },
     "interaction-to-next-paint": { good: 200, mediocre: 500 },
     "interaction_to_next_paint": { good: 200, mediocre: 500 },
-    "first-input-delay": { good: 100, mediocre: 300 },
     "cumulative-layout-shift": { good: 0.1, mediocre: 0.25 },
     "cumulative_layout_shift": { good: 0.1, mediocre: 0.25 },
     "first-contentful-paint": { good: 1800, mediocre: 3000 },

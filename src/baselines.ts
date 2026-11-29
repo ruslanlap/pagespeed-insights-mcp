@@ -1,14 +1,23 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
-import { join } from "path";
+import { join, resolve } from "path";
 import { homedir } from "os";
+import { findProjectDir, loadProjectConfig } from "./budgets.js";
 import type { MetricSpread } from "./multirun.js";
 
 /**
  * Baselines for "did that change actually help" comparisons, persisted under
- * ~/.pagespeed-mcp/baselines.json keyed by url+strategy. The first call on a
+ * <baselines dir>/baselines.json keyed by url+strategy. The first call on a
  * URL records the baseline; later calls compare against it. Verdicts are only
  * given where the two min-max ranges do NOT overlap — comparing medians alone
  * reports improvements that are just the instrument moving.
+ *
+ * Baseline dir precedence (highest wins):
+ *   1. PAGESPEED_BASELINES_DIR
+ *   2. `baselinesDir` in the project's .pagespeed.json (relative to that file)
+ *   3. `.pagespeed/` in the nearest project root (.git or .pagespeed.json),
+ *      created on first write — no need to pre-create it
+ *   4. ~/.pagespeed-mcp (only outside a project, so a personal global store
+ *      is never silently mixed with a team's)
  */
 
 export interface Snapshot {
@@ -22,15 +31,24 @@ export interface Baselines {
   [key: string]: Snapshot;
 }
 
-function baselinesPath(): string {
+function baselinesDir(): string {
   if (process.env.PAGESPEED_BASELINES_DIR) {
-    return join(process.env.PAGESPEED_BASELINES_DIR, "baselines.json");
+    return resolve(process.env.PAGESPEED_BASELINES_DIR);
   }
-  const projectDir = join(process.cwd(), ".pagespeed");
-  if (existsSync(projectDir)) {
-    return join(projectDir, "baselines.json");
+  const root = findProjectDir();
+  if (existsSync(join(root, ".git")) || existsSync(join(root, ".pagespeed.json"))) {
+    const config = loadProjectConfig(root);
+    return config?.baselinesDir
+      ? resolve(root, config.baselinesDir)
+      : join(root, ".pagespeed");
   }
-  return join(homedir(), ".pagespeed-mcp", "baselines.json");
+  // Legacy: cwd has `.pagespeed/` but no .git/.pagespeed.json marker.
+  const legacy = join(process.cwd(), ".pagespeed");
+  return existsSync(legacy) ? legacy : join(homedir(), ".pagespeed-mcp");
+}
+
+function baselinesPath(): string {
+  return join(baselinesDir(), "baselines.json");
 }
 
 function load(): Baselines {
@@ -42,7 +60,7 @@ function load(): Baselines {
 }
 
 function saveAll(b: Baselines): void {
-  const dir = join(baselinesPath(), "..");
+  const dir = baselinesDir();
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   writeFileSync(baselinesPath(), JSON.stringify(b, null, 2));
 }

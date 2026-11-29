@@ -564,10 +564,6 @@ export class ResponseParser {
         score: categories['best-practices']?.score ?? null,
         keyAudits: [] as Array<{ id: string; title: string; score: number | null; description?: string }>,
       },
-      pwa: {
-        score: categories.pwa?.score ?? null,
-        keyAudits: [] as Array<{ id: string; title: string; score: number | null; description?: string }>,
-      },
     };
 
     // Extract key failing audits for each category
@@ -645,7 +641,6 @@ export class ResponseParser {
       largestContentfulPaint: metrics.largestContentfulPaint ?? audits['largest-contentful-paint']?.numericValue,
       cumulativeLayoutShift: metrics.cumulativeLayoutShift ?? audits['cumulative-layout-shift']?.numericValue,
       totalBlockingTime: metrics.totalBlockingTime ?? audits['total-blocking-time']?.numericValue,
-      maxPotentialFID: metrics.maxPotentialFID ?? audits['max-potential-fid']?.numericValue,
       
       // Other metrics
       speedIndex: metrics.speedIndex ?? audits['speed-index']?.numericValue,

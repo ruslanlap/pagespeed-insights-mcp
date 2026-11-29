@@ -190,6 +190,41 @@ describe("public MCP workflow contract", () => {
     }
   });
 
+  it("cancels the sibling multirun cooldown when a combined report fails", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const progress = vi.fn();
+    upstream(psi(0.9, "desktop"), { strategy: "desktop" });
+    nock("https://www.googleapis.com").get("/pagespeedonline/v5/runPagespeed")
+      .query(q => q.strategy === "mobile").reply(async () => {
+        await until(() => progress.mock.calls.length === 1);
+        return [400, "mobile analysis failed"];
+      });
+
+    const result = await client.callTool({
+      name: "pagespeed_analyze_page", arguments: { url, strategy: "both", runs: 2 },
+    }, undefined, { onprogress: progress });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("mobile analysis failed");
+    expect(progress.mock.calls.map(([event]) => event.progress)).toEqual([1]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cancels both combined report cooldowns on MCP cancellation", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    upstream(psi(), { strategy: "mobile" });
+    upstream(psi(0.9, "desktop"), { strategy: "desktop" });
+    const progress = vi.fn();
+    const controller = new AbortController();
+    const pending = client.callTool({
+      name: "pagespeed_analyze_page", arguments: { url, strategy: "both", runs: 2 },
+    }, undefined, { signal: controller.signal, onprogress: progress });
+    const rejected = expect(pending).rejects.toThrow("stop combined report");
+    await until(() => progress.mock.calls.length === 2);
+    controller.abort(new Error("stop combined report"));
+    await rejected;
+    await until(() => vi.getTimerCount() === 0);
+  });
+
   const diagnosticEvidence: Record<string, string[]> = {
     visual: ["360x640", "500ms", "360x2000", "1 mapped DOM nodes"],
     elements: ["img.mobile", "0.125", "300x200px", "Remove lazy loading"],
@@ -205,8 +240,8 @@ describe("public MCP workflow contract", () => {
     expect(result.isError).toBeFalsy();
     for (const evidence of diagnosticEvidence[focus]) expect(text(result)).toContain(evidence);
     if (focus === "visual") {
-      expect(data(result).finalScreenshot.data).toBe("data:image/jpeg;base64,mobile");
-      expect(data(result).filmstrip[0]).toMatchObject({ timing: 500, data: "frame-mobile" });
+      expect(data(result).finalScreenshot).toEqual({ width: 360, height: 640 });
+      expect(data(result).filmstrip[0]).toMatchObject({ timing: 500 });
     }
   });
 
@@ -218,7 +253,7 @@ describe("public MCP workflow contract", () => {
     const evidence = JSON.stringify(data(result));
     expect(evidence).toContain("mobile");
     const desktopEvidence: Record<string, string> = {
-      visual: "data:image/jpeg;base64,desktop", elements: "img.desktop", network: "desktop.js",
+      visual: "img.desktop", elements: "img.desktop", network: "desktop.js",
       javascript: "desktop-duplicate.js", images: "desktop.png", "render-blocking": "desktop.css", "third-parties": "desktop Analytics",
     };
     expect(evidence).toContain(desktopEvidence[focus]);
@@ -291,6 +326,36 @@ describe("public MCP workflow contract", () => {
     if (report === "summary") expect(data(result).results[0].result.performance.score).toBe(0);
     else expect(data(result).results[0].result).toContain("0/100");
     expect(data(result).results[1]).toMatchObject({ url: other, error: expect.stringContaining("page unavailable") });
+  });
+
+  it.each([false, true])("reuses duplicate batch URLs without blocking other URLs (first entry fails: %s)", async failsFirst => {
+    const distinct = upstream(psi(0.9), { url: other });
+    const duplicate = nock("https://www.googleapis.com").get("/pagespeedonline/v5/runPagespeed")
+      .query(q => q.url === url).reply(async () => {
+        // The independent request must start before this first attempt can finish.
+        await until(() => distinct.isDone());
+        return failsFirst ? [400, "first attempt failed"] : [200, psi()];
+      });
+    if (failsFirst) duplicate.get("/pagespeedonline/v5/runPagespeed").query(q => q.url === url).reply(200, psi());
+    const urls = failsFirst ? [url, other, url, url] : [url, other, url];
+    const progress = vi.fn();
+
+    const result = await client.callTool({
+      name: "pagespeed_analyze_batch", arguments: { urls },
+    }, undefined, { onprogress: progress });
+    expect(result.isError).toBeFalsy();
+    const { summary, results } = data(result);
+    expect(summary).toEqual({ total: urls.length, successful: 3, failed: failsFirst ? 1 : 0 });
+    expect(results.map((entry: { url: string }) => entry.url)).toEqual(urls);
+    expect(results[1].result.performance.score).toBe(90);
+    expect(results[2].result.performance.score).toBe(40);
+    if (failsFirst) {
+      expect(results[0].error).toContain("first attempt failed");
+      expect(results[3]).toEqual(results[2]);
+    } else {
+      expect(results[0]).toEqual(results[2]);
+    }
+    expect(progress.mock.calls.map(([event]) => event.progress)).toEqual(failsFirst ? [1, 2, 3, 4] : [1, 2, 3]);
   });
 
   it("clear-cache forces fresh PSI and CrUX fetches after cached workflow calls", async () => {

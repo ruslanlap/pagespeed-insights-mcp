@@ -47,6 +47,8 @@ CI check options:
   --max-fcp <ms>                Maximum FCP in milliseconds
   --max-ttfb <ms>               Maximum TTFB in milliseconds
   --max-bytes <bytes>           Maximum total transfer size in bytes
+  --max-js-bytes <bytes>        Maximum JavaScript transfer bytes
+  --max-image-bytes <bytes>     Maximum image transfer bytes
   --baseline                    Compare against stored baseline (fails on regression)
   --save-baseline               Record or overwrite stored baseline from this run
   --json                        Output machine-readable JSON instead of Markdown
@@ -184,6 +186,12 @@ function parseCheckArgs(args: string[]): ParsedCheckArgs {
         break;
       case "--max-bytes":
         budgetOverrides.totalByteWeight = parseNumFlag(requireValue(), "--max-bytes");
+        break;
+      case "--max-js-bytes":
+        budgetOverrides.jsBytes = parseNumFlag(requireValue(), "--max-js-bytes");
+        break;
+      case "--max-image-bytes":
+        budgetOverrides.imageBytes = parseNumFlag(requireValue(), "--max-image-bytes");
         break;
       default:
         throw new Error(`Unknown option: ${flag}`);

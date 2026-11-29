@@ -14,7 +14,7 @@ Run a Lighthouse performance audit for a single public web page.
 | :--- | :--- | :--- | :--- | :--- |
 | `url` | string | **Yes** | — | Public HTTP/HTTPS URL (e.g., `https://example.com/products`). |
 | `strategy` | string | No | `"mobile"` | Device profile: `"mobile"`, `"desktop"`, or `"both"`. |
-| `categories` | array | No | `["performance"]` | Categories to audit: `"performance"`, `"accessibility"`, `"best-practices"`, `"seo"`, `"pwa"`. |
+| `categories` | array | No | `["performance"]` | Categories to audit: `"performance"`, `"accessibility"`, `"best-practices"`, `"seo"`. |
 | `locale` | string | No | `"en"` | BCP-47 locale tag (e.g., `"en"`, `"uk-UA"`). |
 | `runs` | integer | No | `1` | Number of distinct runs (1–5). Returns median metrics and variance spread. |
 | `report` | string | No | `"summary"` | Detail shape: `"summary"`, `"full"`, `"recommendations"`, `"audit"`, `"performance-map"`. |

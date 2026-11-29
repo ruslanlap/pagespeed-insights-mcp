@@ -49,6 +49,9 @@ import {
   PerformanceBudgetSchema,
   evaluateBudget,
   formatBudgetReport,
+  loadProjectConfig,
+  resolveBudget,
+  type ProjectConfig,
 } from "./budgets.js";
 import { z } from "zod";
 import { V2_TOOLS } from "./tool-definitions.js";
@@ -63,9 +66,11 @@ import {
   parseDataUriImage,
   formatCruxHistogram,
 } from "./formatters.js";
+import { annotateFullPageScreenshot } from "./visual-overlay.js";
 
 const pkg = createRequire(import.meta.url)("../package.json") as { version: string };
 const CHARACTER_LIMIT = 25_000;
+const TRUNCATION_MESSAGE = `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`;
 
 interface CruxMetricTrend {
   metric: string;
@@ -87,37 +92,36 @@ const CRUX_CWV_METRICS: Array<[string, string]> = [
   ["first_contentful_paint", "First Contentful Paint"],
 ];
 
-function stripLargeBase64Fields(value: unknown, depth = 0): unknown {
-  if (depth > 8 || value === null || value === undefined) return value;
+function compactLargeJsonResult(value: unknown, maxChars: number): unknown {
   if (typeof value === "string") {
-    if (value.length > 512 && (value.startsWith("data:image/") || /^[A-Za-z0-9+/=]{512,}$/.test(value))) {
-      return "[omitted base64 image data due to size limit]";
+    let low = 0;
+    let high = Math.min(value.length, maxChars);
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (JSON.stringify(value.slice(0, mid)).length <= maxChars) low = mid;
+      else high = mid - 1;
     }
-    return value;
+    // A prefix's encoded size can shrink when it completes a surrogate pair.
+    // Verify the chosen boundary rather than assuming every shorter slice fits.
+    const prefix = value.slice(0, low);
+    return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => stripLargeBase64Fields(item, depth + 1));
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = stripLargeBase64Fields(v, depth + 1);
+  if (value && typeof value === "object") {
+    const array = Array.isArray(value);
+    const entries: Array<[string, unknown]> = [];
+    let remaining = maxChars - 2; // braces or brackets
+    // ponytail: keep whole top-level entries; add per-tool summaries if one large field hides needed detail.
+    for (const [key, item] of Object.entries(value)) {
+      const encoded = JSON.stringify(item);
+      if (encoded === undefined) continue;
+      const length = encoded.length + (array ? 0 : JSON.stringify(key).length + 1) + (entries.length ? 1 : 0);
+      if (length > remaining) continue;
+      entries.push([key, item]);
+      remaining -= length;
     }
-    return out;
+    return array ? entries.map(([, item]) => item) : Object.fromEntries(entries);
   }
-  return value;
-}
-
-function compactLargeJsonResult(parsed: unknown, maxChars: number): unknown {
-  const stripped = stripLargeBase64Fields(parsed);
-  const serialized = JSON.stringify(stripped, null, 2);
-  if (serialized.length <= maxChars) {
-    return stripped;
-  }
-  return {
-    summary: "Response truncated because serialized JSON exceeded the 25,000-character limit.",
-    preview: serialized.slice(0, Math.max(500, maxChars - 300)),
-  };
+  return null;
 }
 
 export class PageSpeedInsightsServer {
@@ -227,7 +231,10 @@ export class PageSpeedInsightsServer {
         );
       } catch (error) {
         const detail = error instanceof Error ? error.message : "Invalid tool arguments.";
-        return this.toolError(`${detail} Review the tool schema and correct the highlighted field.`);
+        const result = this.toolError(`${detail} Review the tool schema and correct the highlighted field.`);
+        return args?.responseFormat === "json" && V2_TOOLS.some((tool) => tool.name === name)
+          ? this.toV2Result(name, result, "json")
+          : result;
       } finally {
         if (keepalive) clearInterval(keepalive);
       }
@@ -237,6 +244,11 @@ export class PageSpeedInsightsServer {
   private async dispatchTool(name: string, args: unknown): Promise<any> {
     const raw = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
     const { responseFormat = "markdown", ...inputArgs } = raw;
+    // Same project defaults as the CLI: `.pagespeed.json` strategy unless the caller set one.
+    if (name === "pagespeed_analyze_page" || name === "pagespeed_compare_pages") {
+      const project = loadProjectConfig();
+      if (project?.strategy && inputArgs.strategy === undefined) inputArgs.strategy = project.strategy;
+    }
     let result: any;
 
     switch (name) {
@@ -372,16 +384,15 @@ export class PageSpeedInsightsServer {
   }
 
   private toV2Result(tool: string, result: any, responseFormat: unknown): any {
-    const rawText = result.content?.find((item: { type: string }) => item.type === "text")?.text ?? "";
-    const extraContent = (result.content ?? []).filter(
-      (item: { type: string }) => item.type !== "text"
-    );
-    const truncated = rawText.length > CHARACTER_LIMIT;
+    const { content = [], structuredData, ...metadata } = result;
+    const rawText = content.find((item: { type: string }) => item.type === "text")?.text ?? "";
+    const json = responseFormat === "json";
+    const truncated = !json && rawText.length > CHARACTER_LIMIT;
     const text = truncated
       ? `${rawText.slice(0, CHARACTER_LIMIT)}\n\n[Truncated at ${CHARACTER_LIMIT} characters. Request a focused diagnostic or a summary report to reduce output.]`
       : rawText;
-    let parsed: unknown = result.structuredData ?? text;
-    if (result.structuredData === undefined) {
+    let parsed: unknown = structuredData ?? text;
+    if (structuredData === undefined) {
       try {
         parsed = JSON.parse(text);
       } catch {
@@ -392,35 +403,32 @@ export class PageSpeedInsightsServer {
     let structuredContent: Record<string, unknown> = {
       tool,
       result: parsed,
-      ...(truncated
-        ? {
-            truncated: true,
-            truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`,
-          }
-        : {}),
+      ...(truncated ? { truncated: true, truncationMessage: TRUNCATION_MESSAGE } : {}),
     };
 
-    if (responseFormat === "json") {
+    if (json) {
       let jsonText = JSON.stringify(structuredContent, null, 2);
-      if (jsonText.length > CHARACTER_LIMIT && !truncated) {
-        structuredContent = {
-          tool,
-          result: compactLargeJsonResult(parsed, CHARACTER_LIMIT - 500),
-          truncated: true,
-          truncationMessage: `Response limited to ${CHARACTER_LIMIT} characters; use a focused diagnostic or summary report.`,
-        };
-        jsonText = JSON.stringify(structuredContent, null, 2);
+      if (jsonText.length > CHARACTER_LIMIT) jsonText = JSON.stringify(structuredContent);
+      if (jsonText.length > CHARACTER_LIMIT) {
+        const fallback = { tool, result: null, truncated: true, truncationMessage: TRUNCATION_MESSAGE };
+        const maxChars = CHARACTER_LIMIT - JSON.stringify(fallback).length + "null".length;
+        structuredContent = { ...fallback, result: compactLargeJsonResult(parsed, maxChars) };
+        jsonText = JSON.stringify(structuredContent);
+        if (jsonText.length > CHARACTER_LIMIT) {
+          structuredContent = fallback;
+          jsonText = JSON.stringify(fallback);
+        }
       }
       return {
-        ...result,
+        ...metadata,
         content: [{ type: "text", text: jsonText }],
         structuredContent,
       };
     }
 
     return {
-      ...result,
-      content: [{ type: "text", text }, ...extraContent],
+      ...metadata,
+      content: [{ type: "text", text }, ...content.filter((item: { type: string }) => item.type !== "text")],
       structuredContent,
     };
   }
@@ -429,13 +437,13 @@ export class PageSpeedInsightsServer {
     return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
   }
 
-  private async handleAnalyzePageSpeed(args: any) {
+  private async handleAnalyzePageSpeed(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
 
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url, strategy: input.strategy }, "Starting PageSpeed analysis");
 
       const result = await this.client.analyzePageSpeed(input, correlationId);
@@ -469,13 +477,13 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handlePerformanceSummary(args: any) {
+  private async handlePerformanceSummary(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "performance-summary");
 
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url }, "Getting performance summary");
 
       const category = [...new Set(["performance", ...input.category])] as AnalyzePageSpeedInput["category"];
@@ -635,7 +643,7 @@ export class PageSpeedInsightsServer {
     return map;
   }
 
-  private async handleCompareBaseline(args: any) {
+  private async handleCompareBaseline(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "compare-baseline");
 
@@ -702,8 +710,9 @@ export class PageSpeedInsightsServer {
         text += `\n> Savings and ranges do not add up; use the order, not the sum. Quote guaranteed, not median.\n`;
       }
 
-      if (input.budget) {
-        text += `\n${formatBudgetReport(evaluateBudget(result, input.budget))}\n`;
+      const budget = resolveBudget(project, input.url, input.budget);
+      if (budget) {
+        text += `\n${formatBudgetReport(evaluateBudget(result, budget))}\n`;
       }
 
       logger.info({ url: input.url }, "compare_baseline done");
@@ -979,7 +988,7 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handleComparePages(args: any) {
+  private async handleComparePages(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "compare-pages");
 
@@ -1022,10 +1031,12 @@ export class PageSpeedInsightsServer {
       const comparison: Record<string, unknown> = {
         ...this.createComparison(resultA, resultB, input),
       };
-      if (input.budget) {
+      const budgetA = resolveBudget(project, input.urlA, input.budget);
+      const budgetB = resolveBudget(project, input.urlB, input.budget);
+      if (budgetA || budgetB) {
         comparison.budgetEvaluation = {
-          urlA: evaluateBudget(resultA, input.budget),
-          urlB: evaluateBudget(resultB, input.budget),
+          urlA: budgetA ? evaluateBudget(resultA, budgetA) : null,
+          urlB: budgetB ? evaluateBudget(resultB, budgetB) : null,
         };
       }
 
@@ -1060,44 +1071,51 @@ export class PageSpeedInsightsServer {
       const input = BatchAnalysisSchema.parse(args);
       logger.info({ urlCount: input.urls.length }, "Starting parallel batch analysis");
 
-      const results = await Promise.all(
-        input.urls.map(async (url, i): Promise<{ url: string; result?: any; error?: string }> => {
-          try {
-            logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
+      const analyze = async (url: string, i: number): Promise<{ url: string; result?: any; error?: string }> => {
+        try {
+          logger.info({ url, progress: `${i + 1}/${input.urls.length}` }, "Analyzing URL");
 
-            const result = await this.client.analyzePageSpeed(
-              {
-                url,
-                strategy: input.strategy,
-                category: input.category,
-                locale: input.locale,
-                ...(input.engine ? { engine: input.engine } : {}),
-                ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
-              },
-              correlationId
-            );
-
-            this.client.notifyProgress();
-            return {
+          const result = await this.client.analyzePageSpeed(
+            {
               url,
-              result:
-                input.report === "full"
-                  ? this.formatAnalysisReport(result, {
-                      url,
-                      strategy: input.strategy,
-                      category: input.category,
-                      locale: input.locale,
-                    })
-                  : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
-            };
-          } catch (error) {
-            const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-            logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
-            this.client.notifyProgress();
-            return { url, error: urlErrorMessage };
-          }
-        })
-      );
+              strategy: input.strategy,
+              category: input.category,
+              locale: input.locale,
+              ...(input.engine ? { engine: input.engine } : {}),
+              ...(input.extraHeaders ? { extraHeaders: input.extraHeaders } : {}),
+            },
+            correlationId
+          );
+
+          return {
+            url,
+            result:
+              input.report === "full"
+                ? this.formatAnalysisReport(result, {
+                    url,
+                    strategy: input.strategy,
+                    category: input.category,
+                    locale: input.locale,
+                  })
+                : this.createPerformanceSummary(result, { url, strategy: input.strategy }),
+          };
+        } catch (error) {
+          const urlErrorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+          logger.warn({ url, error: urlErrorMessage }, "URL analysis failed");
+          return { url, error: urlErrorMessage };
+        } finally {
+          this.client.notifyProgress();
+        }
+      };
+
+      // Only matching URLs wait for an earlier entry to populate the cache.
+      const pending = new Map<string, ReturnType<typeof analyze>>();
+      const results = await Promise.all(input.urls.map((url, i) => {
+        const previous = pending.get(url);
+        const next = previous ? previous.then(() => analyze(url, i)) : analyze(url, i);
+        pending.set(url, next);
+        return next;
+      }));
 
       return {
         content: [
@@ -1166,14 +1184,14 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handleGetRecommendations(args: any) {
+  private async handleGetRecommendations(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-recommendations");
 
     try {
       const input = AnalyzePageSpeedSchema.parse(args);
       const workspaceDir = typeof args?.workspaceDir === "string" ? args.workspaceDir : undefined;
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url, strategy: input.strategy }, "Generating performance recommendations");
 
       const result = await this.client.analyzePageSpeed(input, correlationId);
@@ -1498,8 +1516,29 @@ export class PageSpeedInsightsServer {
         report += `\n`;
       }
 
+      const { finalScreenshot, filmstrip, fullPageScreenshot } = visualData;
+      const overlay = await annotateFullPageScreenshot(
+        fullPageScreenshot,
+        elementData.lcpElement,
+        elementData.clsElements.map(({ node }) => node)
+      );
+      const region = (node: typeof elementData.lcpElement) => node && ({
+        selector: node.selector,
+        boundingRect: node.boundingRect,
+      });
+      // Overlay follows the original final screenshot; it never replaces it.
+      if (overlay) imageBlocks.splice(Math.min(1, imageBlocks.length), 0, overlay);
       return {
-        structuredData: visualData,
+        structuredData: {
+          finalScreenshot: finalScreenshot && { width: finalScreenshot.width, height: finalScreenshot.height },
+          filmstrip: filmstrip.map(({ timing, timestamp }) => ({ timing, timestamp })),
+          fullPageScreenshot: fullPageScreenshot && {
+            screenshot: { width: fullPageScreenshot.screenshot.width, height: fullPageScreenshot.screenshot.height },
+            nodes: fullPageScreenshot.nodes,
+          },
+          lcpElement: region(elementData.lcpElement),
+          clsElements: elementData.clsElements.map(({ node, score }) => ({ node: region(node), score })),
+        },
         content: [
           {
             type: "text",
@@ -2003,7 +2042,7 @@ export class PageSpeedInsightsServer {
     }
   }
 
-  private async handleGetFullAudit(args: any) {
+  private async handleGetFullAudit(args: any, project: ProjectConfig | null = loadProjectConfig()) {
     const correlationId = randomUUID();
     const logger = createRequestLogger(correlationId, "get-full-audit");
 
@@ -2012,7 +2051,7 @@ export class PageSpeedInsightsServer {
         ...args,
         category: args.categories || args.category || ["performance", "accessibility", "best-practices", "seo"],
       });
-      const budget = args?.budget as PerformanceBudget | undefined;
+      const budget = resolveBudget(project, input.url, args?.budget);
       logger.info({ url: input.url, strategy: input.strategy }, "Getting full audit");
 
       const result = await this.client.analyzePageSpeed(

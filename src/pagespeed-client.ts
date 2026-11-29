@@ -175,14 +175,20 @@ export class PageSpeedClient {
     onRunComplete?: () => void
   ): Promise<PageSpeedInsightsResponse> {
     if (input.strategy === "both") {
-      const [mobile, desktop] = await Promise.all([
-        this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
-        this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
-      ]);
-      return {
-        ...mobile,
-        desktopResult: desktop,
-      };
+      const group = new AbortController();
+      const onProgress = this.requestContext.getStore()?.onProgress;
+      return this.withSignal(this.requestSignal(group), async () => {
+        try {
+          const [mobile, desktop] = await Promise.all([
+            this.analyzePageSpeed({ ...input, strategy: "mobile" }, correlationId, onRunComplete),
+            this.analyzePageSpeed({ ...input, strategy: "desktop" }, correlationId, onRunComplete),
+          ]);
+          return { ...mobile, desktopResult: desktop };
+        } catch (error) {
+          group.abort();
+          throw error;
+        }
+      }, onProgress);
     }
 
     const logger = createRequestLogger(correlationId, "analyze-page-speed");
@@ -412,6 +418,10 @@ export class PageSpeedClient {
             if (!response.ok) {
               const errorText = await response.text();
               const error = new Error(`CrUX API error: ${response.status} ${response.statusText} - ${errorText}`);
+              // 403 from CrUX is almost always the API not being enabled on the key's project.
+              if (response.status === 403) {
+                error.message += " Hint: enable the Chrome UX Report API on the key's project (https://console.cloud.google.com/apis/library/chromeuxreport.googleapis.com) and check the key's API restrictions.";
+              }
               if (response.status >= 400 && response.status < 500) error.name = "ClientError";
               throw error;
             }

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nock from "nock";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { resetEnvCache } from "../env.js";
 import { cache } from "../cache.js";
 import {
@@ -13,6 +15,7 @@ import {
 } from "../budgets.js";
 import { setLocalLighthouseRunner } from "../local-lighthouse.js";
 import { runCli } from "../cli.js";
+import { PageSpeedInsightsServer } from "../index.js";
 import type { PageSpeedInsightsResponse } from "../types.js";
 
 vi.mock("../logger.js", () => {
@@ -26,6 +29,7 @@ function sampleResponse(opts: {
   cls?: number;
   tbt?: number;
   bytes?: number;
+  resourceRows?: unknown[];
   stamp?: string;
 } = {}): PageSpeedInsightsResponse {
   const {
@@ -52,6 +56,13 @@ function sampleResponse(opts: {
         performance: { id: "performance", title: "Performance", score, auditRefs: [] },
       },
       audits: {
+        ...(opts.resourceRows && {
+          "resource-summary": {
+            id: "resource-summary", title: "Resources Summary", description: "Network requests grouped by type",
+            score: null, scoreDisplayMode: "informative",
+            details: { type: "table", items: opts.resourceRows },
+          },
+        }),
         "largest-contentful-paint": {
           id: "largest-contentful-paint",
           title: "LCP",
@@ -168,12 +179,30 @@ describe("Performance budgets & project config", () => {
   });
 });
 
-describe("CLI entrypoint (check, --help, --version)", () => {
+it("checks byte medians from distinct runs and fails if any run lacks a resource measurement", () => {
+  const run = (stamp: string, transferSize?: number) => sampleResponse({
+    stamp, resourceRows: [{ resourceType: "script", transferSize }],
+  });
+  const result = run("a", 400);
+  result.multirun = {
+    stats: { analyses: 2, requested: 3, cachedReplays: 1 },
+    runs: [run("a", 400), run("b", 0)],
+    scores: {}, metrics: {},
+  };
+  expect(evaluateBudget(result, { jsBytes: 200 }).checks).toMatchObject([{ actual: 200, passed: true }]);
+  result.multirun.runs[1] = run("b");
+  expect(evaluateBudget(result, { jsBytes: 200 }).violations).toMatchObject([{ actual: null, passed: false }]);
+});
+
+describe("CLI and MCP project workflows", () => {
   let tempDir: string;
   let stdoutChunks: string[];
   let stderrChunks: string[];
   let stdoutSpy: ReturnType<typeof vi.spyOn>;
   let stderrSpy: ReturnType<typeof vi.spyOn>;
+  let cwdSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let mcp: Client | undefined;
+  let app: PageSpeedInsightsServer | undefined;
 
   beforeEach(() => {
     resetEnvCache();
@@ -200,7 +229,12 @@ describe("CLI entrypoint (check, --help, --version)", () => {
     }) as any);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await mcp?.close();
+    await app?.close();
+    mcp = undefined;
+    app = undefined;
+    cwdSpy?.mockRestore();
     stdoutSpy.mockRestore();
     stderrSpy.mockRestore();
     setLocalLighthouseRunner(null);
@@ -211,6 +245,142 @@ describe("CLI entrypoint (check, --help, --version)", () => {
     resetEnvCache();
     cache.clear();
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function useSubdirectory() {
+    const cwd = join(tempDir, "apps", "shop");
+    mkdirSync(cwd, { recursive: true });
+    cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    return cwd;
+  }
+
+  async function connectMcp() {
+    app = new PageSpeedInsightsServer();
+    mcp = new Client({ name: "project-budgets", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await app.connectTransport(serverTransport);
+    await mcp.connect(clientTransport);
+    return mcp;
+  }
+
+  const scriptRow = { resourceType: "script", transferSize: 2400, requestCount: 3 };
+  const imageRow = { resourceType: "image", transferSize: 0, requestCount: 0 };
+
+  it.each([
+    { image: imageRow, actual: 0, code: 0 },
+    { image: { ...imageRow, transferSize: undefined }, actual: null, code: 1 },
+  ])("gates CLI route budgets and distinguishes zero from missing image bytes ($code)", async ({ image, actual, code }) => {
+    useSubdirectory();
+    writeFileSync(join(tempDir, ".pagespeed.json"), JSON.stringify({
+      strategy: "desktop",
+      budget: { jsBytes: 1000, imageBytes: 0 },
+      budgets: { "/checkout": { jsBytes: 2000 } },
+    }));
+    setLocalLighthouseRunner(async () => sampleResponse({ resourceRows: [scriptRow, image] }));
+    expect(await runCli(["check", "http://localhost:3000/checkout", "--max-js-bytes=2400", "--json"])).toEqual({ code, keepAlive: false });
+    expect(JSON.parse(stdoutChunks.join(""))).toMatchObject({
+      strategy: "desktop",
+      budgetEvaluation: {
+        passed: code === 0,
+        checks: [
+          { metric: "jsBytes", actual: 2400, limit: 2400, unit: "bytes", passed: true },
+          { metric: "imageBytes", actual, limit: 0, unit: "bytes", passed: code === 0 },
+        ],
+      },
+    });
+  });
+
+  it("applies MCP project defaults and resolves each compared URL independently", async () => {
+    useSubdirectory();
+    const url = "http://localhost:3000/checkout";
+    const against = "http://localhost:3000/catalog";
+    writeFileSync(join(tempDir, ".pagespeed.json"), JSON.stringify({
+      strategy: "desktop",
+      budget: { jsBytes: 3000, imageBytes: 0 },
+      budgets: { "/checkout": { jsBytes: 2000 }, [against]: { jsBytes: 2400 } },
+    }));
+    setLocalLighthouseRunner(async ({ url: requested }) => sampleResponse({
+      resourceRows: requested === url ? [scriptRow, imageRow] : [scriptRow],
+    }));
+    const client = await connectMcp();
+    const compare = await client.callTool({ name: "pagespeed_compare_pages", arguments: { mode: "pages", url, against } });
+    expect(compare.structuredContent?.result).toMatchObject({
+      strategy: "desktop",
+      budgetEvaluation: {
+        urlA: { passed: false, violations: [{ metric: "jsBytes", actual: 2400, limit: 2000 }] },
+        urlB: { passed: false, violations: [{ metric: "imageBytes", actual: null, limit: 0 }] },
+      },
+    });
+    const analyze = (budget: object) => client.callTool({
+      name: "pagespeed_analyze_page", arguments: { url, strategy: "mobile", budget },
+    });
+    expect((await analyze({ jsBytes: 2400 })).structuredContent?.result).toMatchObject({
+      strategy: "mobile",
+      budgetEvaluation: { passed: true, checks: [{ actual: 2400 }, { actual: 0 }] },
+    });
+    expect((await analyze({ imageBytes: -1 })).isError).toBe(true);
+    expect((await analyze({ unknown: 0 })).isError).toBe(true);
+    const { tools } = await client.listTools();
+    expect(tools.find((tool) => tool.name === "pagespeed_analyze_page")?.inputSchema.properties?.budget).toMatchObject({
+      properties: { jsBytes: { minimum: 0 }, imageBytes: { minimum: 0 } },
+    });
+  });
+
+  it("shares a new checkout baseline between CLI and MCP without writing to the subdirectory", async () => {
+    const subdir = useSubdirectory();
+    vi.stubEnv("PAGESPEED_BASELINES_DIR", undefined);
+    vi.stubEnv("HOME", tempDir);
+    writeFileSync(join(tempDir, ".git"), "gitdir: /not-used-by-discovery\n");
+    const url = "http://localhost:3000";
+    const client = await connectMcp();
+    const uri = "pagespeed://baselines";
+    expect((await client.readResource({ uri })).contents[0]).toMatchObject({ text: "{}" });
+    expect(existsSync(join(tempDir, ".pagespeed"))).toBe(false);
+    let run = 0;
+    setLocalLighthouseRunner(async () => sampleResponse({ stamp: `run-${++run}` }));
+    expect((await runCli(["check", url, "--save-baseline", "--runs", "2"])).code).toBe(0);
+    expect(existsSync(join(tempDir, ".pagespeed", "baselines.json"))).toBe(true);
+    expect(existsSync(join(subdir, ".pagespeed"))).toBe(false);
+    expect(existsSync(join(tempDir, ".pagespeed-mcp"))).toBe(false);
+    expect((await client.readResource({ uri })).contents[0]).toMatchObject({
+      text: expect.stringContaining(`${url}|mobile`),
+    });
+    vi.stubEnv("PAGESPEED_BASELINES_DIR", join(tempDir, "isolated"));
+    expect((await client.readResource({ uri })).contents[0]).toMatchObject({ text: "{}" });
+    expect(existsSync(join(tempDir, "isolated"))).toBe(false);
+  });
+
+  it("uses the checkout store when the working directory is the Git root", async () => {
+    cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(tempDir);
+    vi.stubEnv("PAGESPEED_BASELINES_DIR", undefined);
+    vi.stubEnv("HOME", tempDir);
+    writeFileSync(join(tempDir, ".git"), "gitdir: /not-used-by-discovery\n");
+    setLocalLighthouseRunner(async () => sampleResponse({}));
+    expect((await runCli(["check", "http://localhost:3000", "--save-baseline"])).code).toBe(0);
+    expect(existsSync(join(tempDir, ".pagespeed", "baselines.json"))).toBe(true);
+    expect(existsSync(join(tempDir, ".pagespeed-mcp"))).toBe(false);
+  });
+
+  it("uses the legacy home store outside a project and respects config-relative and environment overrides", async () => {
+    const subdir = useSubdirectory();
+    vi.stubEnv("PAGESPEED_BASELINES_DIR", undefined);
+    vi.stubEnv("HOME", tempDir);
+    const url = "http://localhost:3000";
+    const save = () => runCli(["check", url, "--save-baseline", "--runs", "2"]);
+    let run = 0;
+    setLocalLighthouseRunner(async () => sampleResponse({ stamp: `run-${++run}` }));
+    expect((await save()).code).toBe(0);
+    expect(existsSync(join(tempDir, ".pagespeed-mcp", "baselines.json"))).toBe(true);
+    expect(existsSync(join(subdir, ".pagespeed"))).toBe(false);
+
+    writeFileSync(join(tempDir, ".pagespeed.json"), JSON.stringify({ baselinesDir: "team" }));
+    expect((await save()).code).toBe(0);
+    expect(existsSync(join(tempDir, "team", "baselines.json"))).toBe(true);
+    expect(existsSync(join(subdir, "team"))).toBe(false);
+
+    vi.stubEnv("PAGESPEED_BASELINES_DIR", join(tempDir, "personal"));
+    expect((await save()).code).toBe(0);
+    expect(existsSync(join(tempDir, "personal", "baselines.json"))).toBe(true);
   });
 
   it("prints help and version with exit code 0", async () => {

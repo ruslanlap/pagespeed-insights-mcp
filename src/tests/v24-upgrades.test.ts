@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ProgressNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import nock from "nock";
+import sharp from "sharp";
 import { resetEnvCache } from "../env.js";
 import { cache } from "../cache.js";
 import { PageSpeedInsightsServer } from "../index.js";
@@ -226,6 +227,34 @@ describe("v2.4+ upgrades: zero-config, multimodal visuals, CrUX history, superse
     expect(cruxErr.content[0].text).toContain("GOOGLE_API_KEY is required");
   });
 
+  it("adds an actionable enable hint to a real CrUX 403", async () => {
+    vi.stubEnv("GOOGLE_API_KEY", "k1");
+    await connectMcp();
+    const googleBody = JSON.stringify({
+      error: {
+        code: 403,
+        message: "Permission denied on the service.",
+        status: "PERMISSION_DENIED",
+        details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "ACCESS_DENIED", domain: "googleapis.com" }],
+      },
+    });
+    nock("https://chromeuxreport.googleapis.com")
+      .post("/v1/records:queryRecord")
+      .query(true)
+      .reply(403, googleBody, { "content-type": "application/json" });
+
+    const res = (await client.callTool({
+      name: "pagespeed_get_field_data",
+      arguments: { url: "https://example.com", scope: "origin" },
+    })) as any;
+
+    expect(res.isError).toBe(true);
+    const text = res.content[0].text as string;
+    expect(text).toContain("Permission denied on the service.");
+    expect(text).toContain("enable the Chrome UX Report API");
+    expect(text).toContain("https://console.cloud.google.com/apis/library/chromeuxreport.googleapis.com");
+  });
+
   it("reuses multi-category analyze cache in subsequent diagnose calls (superset cache hit)", async () => {
     vi.stubEnv("GOOGLE_API_KEY", "k1");
     await connectMcp();
@@ -260,10 +289,20 @@ describe("v2.4+ upgrades: zero-config, multimodal visuals, CrUX history, superse
     vi.stubEnv("GOOGLE_API_KEY", "k1");
     await connectMcp();
 
+    const response = makeRichPsiResponse();
+    const frames = ["AAAA", "BBBB", "CCCC", "DDDD", "EEEE"];
+    response.lighthouseResult.audits["screenshot-thumbnails"].details.items =
+      frames.map((data, i) => ({ timing: i * 100, timestamp: i * 100 + 25, data: `data:image/jpeg;base64,${data}` }));
+    Object.assign(response.lighthouseResult, {
+      fullPageScreenshot: {
+        screenshot: { data: `data:image/jpeg;base64,${"A".repeat(40_000)}`, width: 360, height: 1500 },
+        nodes: { hero: { top: 80, left: 16, width: 328, height: 220 } },
+      },
+    });
     nock("https://www.googleapis.com")
       .get("/pagespeedonline/v5/runPagespeed")
       .query(true)
-      .reply(200, makeRichPsiResponse());
+      .reply(200, response);
 
     const res = (await client.callTool({
       name: "pagespeed_diagnose_page",
@@ -275,15 +314,23 @@ describe("v2.4+ upgrades: zero-config, multimodal visuals, CrUX history, superse
     expect(res.content[0].text).toContain("Key Visual Element Regions");
     expect(res.content[0].text).toContain("x=16px, y=80px");
     const images = res.content.filter((c: any) => c.type === "image");
-    expect(images.length).toBeGreaterThanOrEqual(2);
-    expect(images[0]).toEqual({
-      type: "image",
-      mimeType: "image/jpeg",
-      data: SAMPLE_BASE64_JPEG,
+    expect(images).toEqual([SAMPLE_BASE64_JPEG, frames[0], frames[2], frames[4]].map(data => ({
+      type: "image", mimeType: "image/jpeg", data,
+    })));
+    expect(res).not.toHaveProperty("structuredData");
+    expect(res.structuredContent.result).toMatchObject({
+      finalScreenshot: { width: 360, height: 640 },
+      filmstrip: frames.map((_, i) => ({ timing: i * 100, timestamp: i * 100 + 25 })),
+      fullPageScreenshot: {
+        screenshot: { width: 360, height: 1500 },
+        nodes: { hero: { top: 80, left: 16, width: 328, height: 220 } },
+      },
+      lcpElement: { selector: "img.hero-banner-photo", boundingRect: { top: 80, left: 16, width: 328, height: 220 } },
     });
+    expect(JSON.stringify(res.structuredContent)).not.toContain("base64");
   });
 
-  it("keeps responseFormat='json' bounded and parseable when payload exceeds CHARACTER_LIMIT", async () => {
+  it("keeps JSON visual responses small without duplicating screenshot bytes", async () => {
     vi.stubEnv("GOOGLE_API_KEY", "k1");
     await connectMcp();
 
@@ -302,8 +349,77 @@ describe("v2.4+ upgrades: zero-config, multimodal visuals, CrUX history, superse
 
     expect(res.isError).toBeFalsy();
     const parsed = JSON.parse(res.content[0].text);
-    expect(parsed.truncated).toBe(true);
-    expect(res.content[0].text.length).toBeLessThan(25_500);
+    expect(res.content).toHaveLength(1);
+    expect(parsed.truncated).toBeUndefined();
+    expect(parsed.result.finalScreenshot).toEqual({ width: 360, height: 640 });
+    expect(parsed).toEqual(res.structuredContent);
+    expect(JSON.stringify(res)).not.toContain("base64");
+  });
+
+  it.each(["mapped", "unmapped", "incompatible", "corrupt"])("only draws raster overlays on the matching full-page frame (%s)", async (mode) => {
+    await connectMcp();
+    const background = { r: 255, g: 255, b: 255 };
+    const final = await sharp({ create: { width: 40, height: 30, channels: 3, background } }).png().toBuffer();
+    const full = await sharp({ create: { width: 80, height: 120, channels: 3, background } }).webp({ lossless: true }).toBuffer();
+    const response = makeRichPsiResponse();
+    const audits = response.lighthouseResult.audits;
+    audits["final-screenshot"].details = { data: `data:image/png;base64,${final.toString("base64")}`, width: 40, height: 30 };
+    audits["lcp-discovery-insight"].details.items[0].node = {
+      ...audits["lcp-discovery-insight"].details.items[0].node,
+      ...{ lhId: "hero", boundingRect: { left: 1, top: 1, width: 10, height: 8 } },
+    };
+    Object.assign(audits, {
+      "layout-shift-elements": { details: { items: [
+        { score: 0.1, node: { lhId: "shift", selector: "#shift" } },
+        { score: 0.1, node: { lhId: "absent", boundingRect: { left: 30, top: 12, width: 6, height: 6 } } },
+      ] } },
+    });
+    Object.assign(response.lighthouseResult, {
+      fullPageScreenshot: {
+        screenshot: {
+          data: `data:image/webp;base64,${mode === "corrupt" ? "AAAA" : full.toString("base64")}`,
+          width: mode === "incompatible" ? 80 : 40,
+          height: 60,
+        },
+        nodes: mode === "unmapped" ? {} : {
+          hero: { left: 4, top: 32, width: 14, height: 12 },
+          shift: { left: 21, top: 42, width: 13, height: 12 },
+        },
+      },
+    });
+    nock("https://www.googleapis.com").get("/pagespeedonline/v5/runPagespeed").query(true).reply(200, response);
+    const args = { url: "https://example.com", focus: "visual" };
+    const result = (await client.callTool({ name: "pagespeed_diagnose_page", arguments: args })) as any;
+    expect(result.isError).toBeFalsy();
+    const images = result.content.filter((block: any) => block.type === "image");
+    expect(images[0].data).toBe(final.toString("base64"));
+    expect(images).toHaveLength(mode === "mapped" ? 4 : 3);
+    if (mode === "mapped") {
+      expect(images[1].mimeType).toBe("image/png");
+      const { data, info } = await sharp(Buffer.from(images[1].data, "base64")).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      expect(info).toMatchObject({ width: 80, height: 120, channels: 3 });
+      const pixel = (x: number, y: number) => [...data.subarray((y * info.width + x) * 3, (y * info.width + x) * 3 + 3)];
+      expect(pixel(8, 70)).toEqual([0, 255, 0]);
+      expect(pixel(42, 90)).toEqual([255, 0, 0]);
+      expect(pixel(2, 4)).toEqual([255, 255, 255]); // audit rect belongs to a different frame
+      expect(pixel(60, 28)).toEqual([255, 255, 255]); // no full-page mapping
+      expect(pixel(18, 73)).toEqual([255, 255, 255]); // inside the outline, untouched
+      const json = (await client.callTool({ name: "pagespeed_diagnose_page", arguments: { ...args, responseFormat: "json" } })) as any;
+      expect(json.content).toHaveLength(1);
+      expect(JSON.stringify(json)).not.toContain("base64");
+    }
+  });
+
+  it("bounds the JSON text for tool argument errors too", async () => {
+    await connectMcp();
+    const res = (await client.callTool({
+      name: "pagespeed_analyze_page",
+      arguments: { url: "invalid", report: "not-a-report", responseFormat: "json" },
+    })) as any;
+    expect(res.isError).toBe(true);
+    expect(res.content).toHaveLength(1);
+    expect(res.content[0].text.length).toBeLessThanOrEqual(25_000);
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ tool: "pagespeed_analyze_page", result: expect.stringContaining("Review the tool schema") });
   });
 
   it("runs batch analysis in parallel, preserves URL order, and emits progress notifications", async () => {
